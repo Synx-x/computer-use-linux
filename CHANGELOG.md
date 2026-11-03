@@ -7,7 +7,432 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.36] - 2026-11-01
+
+### Added
+
+- List and focus windows through `zwlr_foreign_toplevel_manager_v1` on wlroots compositors without a dedicated backend, such as stock labwc, phoc and river-classic. Windows carry no pids or bounds, and focus requires a unique app id and title match.
+- Selkies container guide: run the server inside a linuxserver.io Selkies desktop container, reached from the host's MCP client over `docker exec`, with a launcher that joins the desktop session (`skills/computer-use-linux/references/selkies-setup.md`).
+- `press_key` sends chords through `wtype` on Wayland sessions without ydotool whose session bus answers that no RemoteDesktop portal exists, as on wlroots compositors with xdg-desktop-portal-wlr (Sway, labwc, river, phoc, cage). Chords used to fail there. The portal stays preferred when it exists, when a keyboard session is already active, or with `COMPUTER_USE_LINUX_FORCE_PORTAL_KEYBOARD=1`. A missing or unreachable bus, a timeout or any other error keeps the portal route, and a failed or denied portal request is never replayed through wtype.
+
 ### Fixed
+
+- Hyprland background input releases a key left down when a `send_key_state` batch stops between its down and up events, or when the batch's outcome is unknown, so the target app does not start its own key repeat. The error says whether the release went through, and the release waits at most a second.
+- An element action whose target window shares its pid with another window of the same app (Chromium) is refused when the cached tree was narrowed to the other window and the target names that one window (a `window_id`, or an `app_id`, `wm_class` or title that matches it alone). Before, a matching pid passed the check. An app-wide tree, or an `app_id` shared by several windows, still passes on the pid.
+- A post-action tree keeps the window it was taken for, so a follow-up action on the same window with an index from that tree passes the ownership check instead of asking for a new `get_app_state`. A window with no pid (i3, sway, COSMIC) is recorded only when the tree was narrowed to its frame, and its tree no longer borrows the previous snapshot's app. A tree narrowed through the previous snapshot's window scope (a target with no `window_id` or title) is recorded as that snapshot's window only when it came from the same pid and matched the same frame; otherwise it records no window. The snapshot's window, encoding and window scope are now stored together, so a concurrent call can no longer stamp one snapshot's window scope onto another.
+- `perform_action`, `set_value`, and `press_key` and `type_text` in Hyprland background mode refuse a `screenshot_after: "window"` crop when the target window is not focused, since they do not raise it and the crop could show whatever covers it. No backend reports whether a window is covered, so on tiling layouts (sway, i3, Hyprland, labwc) this also refuses a window that sits visible beside the focused one, as `get_app_state` already does for its targeted screenshot. Use `screenshot_after: "screen"`, or the `screenshot` tool, which raises the target first.
+- A compositor title that decorates the accessibility frame name, such as `PlanetScale - Chromium (Profile 1)` for the frame `PlanetScale - Chromium`, now narrows the tree to that window: the longest frame name the title starts with, followed by ` (...)` or ` - ...`.
+- Hyprland background mode checks that the target is a Hyprland window before it refuses input it cannot map, and takes the `press_key` grammar of every other backend, so modifiers with no key (`Ctrl+Shift`) are refused. Background window capture reads the window's `stableId` from the listing that resolved it instead of listing every client again.
+- `perform_action` and `set_value` with a window-style target and a `pid` fall back to the pid for the ownership check when the window listing is unavailable, as on GNOME without the Shell extension. Without a pid they still refuse.
+
+Thanks @joshuadavidthomas for the wlr foreign toplevel backend ([#359](https://github.com/agent-sh/computer-use-linux/pull/359)) and the wtype chord route ([#360](https://github.com/agent-sh/computer-use-linux/pull/360)), and @berney for the Selkies container guide ([#361](https://github.com/agent-sh/computer-use-linux/pull/361)).
+
+## [0.7.35] - 2026-10-31
+
+### Added
+
+- Hyprland background mode: with `COMPUTER_USE_LINUX_HYPRLAND_BACKGROUND=1`, `type_text` and `press_key` calls that name a target window send keys through Hyprland's `send_key_state` dispatcher without focusing it, and `get_app_state` and `screenshot` capture an unfocused target alone with `grim -T` instead of raising it or using the portal. Targets on hidden workspaces are captured until two frames match, because Hyprland repaints them only when captured. The user's focus, cursor and workspace stay put, so an agent can work on a window on another workspace. Keys go over Hyprland's control socket, never in a process's arguments, and show on the action indicator (masked unless the target's field is known not to be secret). Text is mapped for a US layout and refused whole otherwise.
+
+### Fixed
+
+- `get_app_state` refuses a screenshot of a targeted window that is not focused before it captures anything. It used to capture the whole desktop first and then refuse, so on a portal session the call raised a consent prompt and grabbed every monitor only to discard the image.
+- Keep the remote desktop restore grant when EIS setup fails after `Start` on a non-GNOME session such as COSMIC, so persistence does not drop the grant and prompt for consent again.
+- Connect the pixelflux client to the configured loopback host instead of always dialing 127.0.0.1, so `[::1]:PORT` reaches an IPv6-only server. Read screenshot dimensions from the PNG header instead of fully decoding the image, cap the typing request timeout at two minutes, and refuse text past the timeout budget before anything is sent instead of timing out mid-typing.
+
+## [0.7.34] - 2026-10-31
+
+### Added
+
+- `get_app_state` takes `interactive_only: true` to return only nodes with an action, editable text or a value, plus headings, status and live regions, windows and dialogs. Containers are collapsed and `element_index` values match the full tree ([#338](https://github.com/agent-sh/computer-use-linux/issues/338)).
+
+### Changed
+
+- Accessibility trees in `get_app_state`, `get_tree_page`, `include_tree` results and spill files use a compact node encoding: null, empty, zero and false fields are left out, containers drop the U+FFFC placeholder text, and `actions` lists action names. `get_app_state` with `verbose: true` returns the full encoding. Compaction also drops containers whose only text is that placeholder and whose only actions are the `doDefault`, `showContextMenu` and `clickAncestor` that Chromium lists on every element ([#338](https://github.com/agent-sh/computer-use-linux/issues/338)).
+- A `title` or `window_id` target narrows the tree to that window when the app exposes several windows under one AT-SPI application root, as Chromium does. The app's popups, dialogs and unnamed windows stay, since Chromium lists them beside the window; `include_tree` results use the same scope ([#338](https://github.com/agent-sh/computer-use-linux/issues/338)).
+
+### Fixed
+
+- Give `perform_action` and `set_value` the optional app target `click` takes (`pid`, `window_id`, `app_id`, `wm_class`, `window_title`). With a target, an `element_index` or selector from another app's `get_app_state` snapshot is refused with the message `click` returns, instead of acting on that app. When the window backend reports no pid for the target window (i3, sway, COSMIC), all four tools compare the snapshot's window instead and refuse when they differ or when the snapshot was not taken for a window. An `element_identifier` whose bus owner is a different pid than the target is refused. The window is not focused. Calls without a target behave as before ([#337](https://github.com/agent-sh/computer-use-linux/issues/337)).
+- Build the release binaries with cargo-zigbuild against glibc 2.28, so they run on RHEL 8, Debian 10, Ubuntu 20.04 and newer. v0.7.33 needed glibc 2.38 for the main binary and 2.43 for the indicator, so it failed on Ubuntu 22.04, and the indicator also failed on Ubuntu 24.04 and Debian 13. The release job now fails if a binary needs a newer glibc. Thanks @zqj2021 for the report and symbol analysis ([#339](https://github.com/agent-sh/computer-use-linux/issues/339)).
+- Keep KWin window IDs within JavaScript's exact integer range (2^53-1), so JavaScript MCP clients can pass a `window_id` from `list_windows` back unchanged. KWin hashed the window UUID into all 64 bits, and clients that parse JSON numbers as doubles rounded the ID. KWin IDs change once with this release and stay stable per window after it. Every other backend already returned IDs in range. Tool schemas now advertise the maximum, and a `window_id` that is not an integer from 0 to 2^53-1, including a rounded ID above the u64 range, is rejected with a prompt to re-run `list_windows` instead of being matched by rounding. Thanks @Movoid for the report ([#341](https://github.com/agent-sh/computer-use-linux/issues/341)).
+
+## [0.7.33] - 2026-10-30
+
+### Added
+
+- Drive Selkies desktops through the configured pixelflux computer-use API for screenshots, clicks, scrolling, drags and keyboard input. Map element targets from logical layout coordinates and keep uncertain input outcomes from being replayed.
+
+### Fixed
+
+- Keep pixelflux input serialized until its request completes, including after the caller cancels it.
+- Use the portal's negotiated EIS pointer regions on GNOME so fractional scaling can reach the right and bottom screen edges. Keep the legacy D-Bus path when EIS is unsupported.
+- Bound wlroots output discovery even when a Wayland peer stops responding, and include pixelflux in input readiness diagnostics.
+
+Thanks @berney for the pixelflux backend ([#331](https://github.com/agent-sh/computer-use-linux/pull/331)) and @DenysFizer for the GNOME fractional-scaling report ([#330](https://github.com/agent-sh/computer-use-linux/issues/330)).
+
+## [0.7.32] - 2026-10-29
+
+### Added
+
+- List and activate labwc windows through the Selkies IPC extension. Require matching compositor identities and unique window matches; omit bounds when output scaling cannot be verified.
+
+### Fixed
+
+- Keep native X11 clicks, scrolls and drags on the selected X display through XTEST. Repeated clicks land after another device moves the pointer, and missing xdotool returns an error without a system-wide fallback.
+- Send paced intermediate motion for XTEST, uinput and portal drags. Preserve valid portal drags across monitor gaps and attempt button release after failed presses or motion.
+- Keep the terminal paste chord when Konsole exposes focused container widgets, while retaining ordinary paste for editable fields.
+- Read KDE logical output geometry from KWin for portal mapping and keep layout revalidation on the selected source.
+- Avoid duplicate GNOME indicator hides during capture acknowledgement. Preserve compositor settling and tolerate short renderer stalls without replaying an action.
+- Keep labwc window identities within JavaScript's exact integer range, reject ambiguous activation, and preserve listings containing byte-truncated UTF-8 titles.
+- Snapshot forced GTK/Qt accessibility bridge state from the selected compositor so readiness and capabilities agree.
+
+Thanks @berney for the KDE and labwc contributions ([#316](https://github.com/agent-sh/computer-use-linux/pull/316), [#317](https://github.com/agent-sh/computer-use-linux/pull/317), [#318](https://github.com/agent-sh/computer-use-linux/pull/318)), @qixuancao for the GNOME capture fix ([#319](https://github.com/agent-sh/computer-use-linux/issues/319), [#320](https://github.com/agent-sh/computer-use-linux/pull/320)), and @martin152 for the X11 pointer and drag reproductions ([#321](https://github.com/agent-sh/computer-use-linux/issues/321), [#322](https://github.com/agent-sh/computer-use-linux/issues/322), [#323](https://github.com/agent-sh/computer-use-linux/issues/323), [#326](https://github.com/agent-sh/computer-use-linux/pull/326)).
+
+## [0.7.31] - 2026-10-28
+
+### Fixed
+
+- Use per-monitor RemoteDesktop portal streams for COSMIC pointer coordinates. Its uinput absolute pointer maps onto the active monitor, which could send clicks to the wrong window on mixed-size displays.
+- Use COSMIC's EIS connection when available and wait for its input devices to resume before sending the first event, preventing text prefixes and clicks from being lost during portal startup.
+- Preserve the receiving window or app target across portal consent and verify its focus again before typing, key chords, and targeted pointer input. Cancelled portal keyboard startup and failed focus verification send no input.
+- Verify existing GNOME Introspect app focus without calling Shell FocusApp, which opens the overview. Window activation requires the GNOME Shell extension.
+- Read COSMIC window geometry and logical output origins for targeted screenshots and relative input. Wait for both snapshots and keep window IDs within JavaScript's exact integer range. PID remains optional because the protocol does not expose it.
+
+Thanks @madnix007 for the report ([#312](https://github.com/agent-sh/computer-use-linux/issues/312), [#313](https://github.com/agent-sh/computer-use-linux/pull/313)).
+
+## [0.7.30] - 2026-10-28
+
+### Changed
+
+- Return from short commands as soon as they finish, instead of polling their output every 10 ms. On KDE Plasma, `doctor` takes about 43 ms instead of 221 ms, and a `get_app_state` call that reuses cached diagnostics takes about 50 ms less.
+
+Thanks @ofek29 for the performance improvement and regression coverage ([#308](https://github.com/agent-sh/computer-use-linux/pull/308)).
+
+## [0.7.29] - 2026-10-27
+
+### Changed
+
+- Reuse the desktop diagnostics behind the `get_app_state` readiness block for up to 30 seconds, so a repeat call on KDE Plasma takes about 140 ms less and starts 6 of the 26 diagnostic subprocesses. Those 6 recheck accessibility on every call, so switching it on or off takes effect at once. A call runs all the diagnostics before it answers when it passes `verbose: true`, when its screenshot, window lookup, or accessibility tree read fails, or when it finds a window that the cached diagnostics say no backend can list. The call after a failed observation, a failed action, or a setup tool runs them too, and `doctor` always runs them.
+
+Thanks @ofek29 for the performance improvement and regression coverage ([#305](https://github.com/agent-sh/computer-use-linux/pull/305)).
+
+## [0.7.28] - 2026-10-27
+
+### Fixed
+
+- Report `backend: "unavailable"` when `focused_window`, `activate_window`, or `list_windows` fails, instead of claiming `gnome-shell-introspect`. On niri, KDE, Hyprland, and other non-GNOME sessions the old label pointed troubleshooting at GNOME Shell. The `windows` CLI command already used this value. When no window has focus, `focused_window` now names the backend that answered.
+
+Thanks @lihaoze123 for the fix and @luochen1990 for the report ([#301](https://github.com/agent-sh/computer-use-linux/pull/301), [downstream issue](https://github.com/lihaoze123/niri-computer-use/issues/2)).
+
+## [0.7.27] - 2026-10-25
+
+### Added
+
+- `get_tree_page` pages through the latest cached tree by node offset, for hosts that cannot read the spill file.
+
+### Changed
+
+- Keep tool results under 32,000 bytes when they carry a large accessibility tree: the result holds the leading nodes, and the whole compacted tree goes to a private file named in `accessibility_tree_spill`, with the same `element_index` values. A 2,000-node tree was about 1.2 MB of JSON, far past what MCP hosts show a model. The file lasts until the next snapshot or until the server exits.
+
+## [0.7.26] - 2026-10-25
+
+### Fixed
+
+- Keep searching a focused Chromium document for its focused contenteditable editor, and stop claiming that typed text went nowhere when focus is on a non-editable element. Thanks @pnll1991 for the report and the patch. (#290)
+- Return the partial accessibility tree, marked truncated, when a snapshot reaches its 10-second deadline, instead of failing with an empty tree.
+- Allow `max_nodes` up to 10000, so a snapshot can read past a large embedded browser document to the app's own controls. The default stays 1000. (#290)
+- Isolate the text preflight test from an inherited KDE desktop session. Thanks @ArcticLampyrid. (#293)
+
+## [0.7.25] - 2026-10-24
+
+### Fixed
+
+- Accept global AT-SPI logical pointer coordinates with `coordinate_space: "atspi"`, map them through verified KWin window and output geometry, and preserve raw screenshot pixels as the default. (#281)
+- Reject ambiguous same-process window ownership before checking a caller-supplied point, including when an explicit window ID is supplied.
+- Capture through an already-running desktop portal without requiring a D-Bus activation file, supporting supervised isolated desktops.
+
+## [0.7.24] - 2026-10-24
+
+### Fixed
+
+- Keep semantic recovery trees local and invalidate cached indices before a recovered action, requiring fresh state instead of silently renumbering the caller's last tree.
+- Pin recovery to the observed process and exact window/backend identity, and reject name-only or PID-unproved rebinding after the original AT-SPI owner disappears. Thanks @ilysenko for the review.
+
+## [0.7.23] - 2026-10-24
+
+### Fixed
+
+- Report failed desktop actions and intentional refusals as MCP tool errors with `isError: true`, while preserving successful results when only post-action observation fails. Thanks @OnlyHa1bara. (#280)
+- Read stable machine-readable AT-SPI action names so Qt buttons use native click/press/toggle activation instead of pointer fallback. Thanks @sinantux for the detailed reports. (#281)
+- Map KWin element clicks using coherent frame, client, output and scale geometry. Reject ambiguous window ownership, unknown desktop visibility, mixed output scales and stale pointer dimensions before sending input. (#281)
+- Keep KWin Save/Open dialogs, confirmation prompts and verified interactive transients targetable, including dialogs that skip the taskbar. (#286)
+- Refresh stale semantic AT-SPI targets once before action dispatch, preserving the original app scope and never replaying numeric-index or already-dispatched actions. (#282)
+- Scope `get_app_state` by short or reverse-DNS `app_id` values, reject ambiguous aliases, and avoid whole-desktop fallback for unresolved explicit app IDs. (#283)
+- Verify editable-text `set_value` results with exact full-content readback, report mismatches or verification failures instead of false success, and mark password fields unverifiable. (#284)
+- Reject unsupported X11 PointerRoot keyboard monitoring before typing, preserve one xdotool dispatch with an explicit monitoring warning, and never replay the text. (#272)
+
+### Security
+
+- Update Tokio to 1.53.3 and register the GNOME indicator socket with the I/O-safe `AsyncFd::register` API, addressing RUSTSEC-2026-0386. Thanks @OnlyHa1bara. (#280)
+- Update Pi and schema-check dependencies, including patched Undici, Vitest, Zod, body-parser, fast-uri and ip-address. Regenerate the bundled MCP client. (#285)
+
+## [0.7.22] - 2026-10-20
+
+### Fixed
+
+- Detect keyboard grabs and focus transitions during X11 text dispatch, including a brief grab that drops a contiguous block of characters while the keymap and polled focused-window ID stay unchanged. Return an error without replaying the text. The regression exercises real byte loss, restored focus, stable ASCII/Unicode, and restored layout changes. This addresses a reproduced loss mechanism from the investigation of #272; the trigger of the reporter's original spontaneous capture is not confirmed.
+
+## [0.7.21] - 2026-10-20
+
+### Fixed
+
+- Read WebKitGTK accessibility content through well-known AT-SPI child references and indexed localized action methods. Bound action discovery and revalidation so unresponsive peers do not block later input. Thanks @OnlyHa1bara. (#273)
+- Return an error after X11 typing if an XKB layout replacement or a persistent mapping/group change is detected. Detect the reported br-to-us-to-br replacement even when the original layout is restored. Do not replay dispatched input. Preserve xdotool dispatch with an explicit warning when monitoring cannot start. This detects the layout-change case in #272; it does not repair dispatched text, prove field contents, detect every transient remap/group change, or fix the separately reported loss with a stable keymap. Thanks @JADRT22 for the reproduction.
+
+## [0.7.20] - 2026-10-18
+
+### Fixed
+
+- Warn after X11 xdotool text dispatch that non-US or changing XKB layouts can silently substitute symbols. Require inspecting the text before submitting it. Correct the post-action test subprocess selector so its assertions execute. (#267)
+
+## [0.7.19] - 2026-10-17
+
+### Fixed
+
+- MCP hosts that probe with `server/discover` before `initialize` (MCP 2026-07-28) no longer fail with "expect initialized request". The server now uses rmcp 3.5.1, keeps the connection open after an empty probe so the host can initialize, and supports metadata-bearing discovery requests.
+
+## [0.7.18] - 2026-10-17
+
+### Added
+- Support opt-in post-action observation (`screenshot_after: true | "screen" | "window"`, `format`, `quality`, `scale`, `max_width`, `max_height`, `max_bytes`, and `include_tree: true`) on mutating tools (`click`, `drag`, `scroll`, `press_key`, `type_text`, `perform_action`, `set_value`, `activate_window`, `move_window`, and `resize_window`) so an action and its verification can complete in one MCP round trip. (#259)
+
+## [0.7.17] - 2026-10-16
+
+### Fixed
+- Stabilize Hyprland wtype input for long text in confirmed nonsecret fields. Keep terminal and unknown-field text on private stdin, limited to 100 Unicode characters per call, and reject confirmed password fields. (#256)
+- Preserve missing-focus warnings for content trees, including renderer hints computed before tree compaction. Recognize Electron editable states and qualify successful text input as dispatch-only. (#256)
+
+## [0.7.16] - 2026-10-13
+
+### Fixed
+- Replace the KWin backend atomic update with stable Rust primitives so source builds work on Rust 1.93.1. (#252)
+
+## [0.7.15] - 2026-10-10
+
+### Fixed
+- Treat focused AT-SPI terminals as keyboard targets without requiring an EditableText interface. Keep warnings for other non-editable controls. (#246)
+- Send X11 text newlines as Return instead of Linefeed, with one newline per CRLF pair. (#247)
+
+## [0.7.14] - 2026-10-10
+
+### Fixed
+- Wait for COSMIC focus state and verify window activation. Report missing initial state as an error, discard closed windows, and wait for complete monitor layouts. (#245)
+- Preserve screenshots in native Pi codemode calls with structured results and image blocks accepted by `image()`. Expose MCP tool errors in structured results. (#243)
+
+## [0.7.13] - 2026-10-08
+
+### Fixed
+- Remove new portal screenshot files after reading them, including invalid images and cancelled queued reads. Snapshot Pictures filenames before requesting capture, preserve existing names, and hold the returned file open so a replacement cannot reuse its inode.
+- Shorten ydotool test directory names so private scratch paths fit Unix socket limits.
+
+## [0.7.12] - 2026-10-07
+
+### Added
+- Add a native GNOME Shell activity indicator with cursor motion, click pulses, keycaps, typed-text masking, agent colors and idle fading. The helper preserves shared capture exclusion and rejects captures when hiding is not acknowledged.
+- On-screen indicator, on by default: `computer-use-linux-indicator` draws a
+  software cursor that glides to coordinate pointer targets and ripples on
+  click, keycaps and a typing line for keyboard input,
+  an edge glow, and a status pill naming the agent from the MCP `clientInfo`.
+  Pointer actions wait 350 ms for the cursor to land; AT-SPI actions report
+  their status without moving it. Screen captures require the capture lock
+  and a valid hide acknowledgement from a running overlay. `set_value`
+  values are always masked; keycaps and typed text are masked for password
+  or unknown focus. Uses `wlr-layer-shell` or the GNOME Shell extension; set
+  `COMPUTER_USE_LINUX_INDICATOR=0` to turn it off. Installed by `./install.sh`,
+  `cargo install`, npm, and published as a release asset.
+
+### Fixed
+
+- Reuse desktop session discovery until its environment changes. Process screenshot files and encode images on one blocking worker so large captures keep MCP responsive without multiplying decoded-image memory.
+- Refresh already-enabled GNOME extension assets during installation and report the required session restart.
+- Mask generic text-box roles, terminal focus and generic enum fallback roles in typed text and keycaps. GTK obscured entries can advertise the same text-box role as public entries.
+- `setup-window-targeting` enables the system extension in `/usr/share/gnome-shell/extensions` if a distribution package installed it. It installs the user extension in `~/.local/share/gnome-shell/extensions` only if there is no system extension. If there is a system extension, setup removes the user extension from earlier setups and asks for a GNOME Shell reload. Before, setup always installed the user extension, and GNOME Shell used it instead of the system extension, so package updates had no effect.
+- The GNOME Shell extension supports GNOME Shell 51.
+- On at-spi2-core 2.62 and later, the doctor check `screen_reader_enabled` failed with "No such property ScreenReaderEnabled", because 2.62 removed that D-Bus property. If the property does not exist, doctor now reads the `org.gnome.desktop.a11y.applications screen-reader-enabled` setting. With older at-spi2-core versions, doctor still reads the property.
+- The doctor checks `at_spi_enabled` and `screen_reader_enabled` now show text such as "AT-SPI IsEnabled is false" and "Screen reader is off". Before, they showed raw D-Bus output such as `b false` or `(<false>,)`.
+
+## [0.7.11] - 2026-10-04
+
+### Fixed
+
+- Doctor now separates detected screenshot routes from verified capture. A detected route reports `screenshot_capture_status: "unverified"` and `can_capture_screenshots: false`; use `get_app_state` with a screenshot to obtain `verified` or `failed`. Unverified capture is a setup warning, and callers should not treat the boolean alone as a missing backend.
+- GNOME literal text prefers the portal and rejects strings its keymap cannot represent before typing. Wayland coordinate input refuses inaccurate relative-motion fallback. (#226)
+- Portal wheel direction matches compositor axis signs on GNOME and KDE. (#226)
+- Screenshot errors retain their backend causes, and diagnostic subprocesses have bounded execution and cleanup.
+
+### Changed
+- Local development builds keep line information with less debug data, and CI host builds share their cache. Release settings are unchanged. (#225)
+- Pi and schema-check dependency lockfiles address audit findings. (#221)
+
+## [0.7.10] - 2026-10-01
+
+### Security
+- COSMIC targeted input trusts compositor-reported focus rather than an
+  activation cache, and no longer writes focus state into a shared temporary
+  file. GNOME extension calls verify the unique owner of `org.gnome.Shell`. (#215)
+- Portal responses are bound to the expected sender and request path.
+  Screenshot files reject symlinks and non-regular files and enforce byte and
+  decoded-pixel limits before processing. (#215)
+- Automatic ydotool discovery accepts only private, same-user sockets and
+  no longer falls back to shared `/tmp` sockets. The installer creates a
+  mode-0600 daemon socket; `YDOTOOL_SOCKET` remains an explicit override. (#215)
+- Scroll amounts must be finite and within -100 to 100 before input locks
+  are taken. Pi executable and PATH overrides must use absolute paths. (#215)
+
+### Fixed
+- MCP safety checks recognize npm launcher error output without weakening
+  the failure assertions. (#214)
+
+## [0.7.9] - 2026-10-01
+
+### Fixed
+- Screenshot execution failures return MCP tool results with `isError: true`
+  and the original error message. Window targeting, capture, crop, and resize
+  failures no longer surface as JSON-RPC internal errors that some clients
+  mistake for broken connections. (#210)
+- KWin temporary plugin sequences use the current atomic update API so
+  builds with warnings denied pass on Rust 1.99. (#211)
+
+## [0.7.8] - 2026-10-01
+
+### Added
+- Official Claude Code and Codex plugin. The repo is a marketplace for both
+  hosts: `claude plugin marketplace add agent-sh/computer-use-linux` or
+  `codex plugin marketplace add agent-sh/computer-use-linux`. The plugin ships
+  the skill and a launcher that downloads the release binaries pinned to the
+  plugin version, verifies their sha256, and caches them per version. The
+  Codex manifest forwards the desktop session variables that Codex strips
+  from MCP server environments. `COMPUTER_USE_LINUX_BIN` runs a local build. (#202)
+
+### Fixed
+- Native X11 queries now enforce one deadline in the transport itself.
+  Connect, handshake, and every reply share a 2-second bound, so a stalled
+  X server closes the query connection instead of leaving a blocked worker
+  running after a timeout. The `doctor` X11 check no longer spawns a
+  detached thread. Unix sockets, literal IP addresses, and `localhost` need
+  no resolver; a remote hostname in `DISPLAY` resolves through
+  `getent ahosts` under the same bound, and a missing or failing lookup
+  reports the X11 route as unavailable. Fix by Gary Lysenko (ilysenko),
+  from ilysenko/codex-desktop-linux#1532. (#203)
+- Accessibility snapshots stay stable during input. The cached nodes and
+  the pid that owns them are now one snapshot, and `get_app_state`
+  publishes a new one only after in-flight input finishes. An index that
+  passed the owner check can no longer resolve to another app's node
+  mid-action. `perform_action` and `set_value` now take the input lock that
+  `click` and `scroll` already held. Fix by Gary Lysenko (ilysenko), from
+  ilysenko/codex-desktop-linux#1532. (#203)
+- PTY metadata alone no longer makes a window a paste-capable terminal. The
+  paste chord comes only from a known terminal app id or WM_CLASS, so an
+  IDE with an integrated terminal keeps the standard paste shortcut. PTY
+  enrichment now also recognizes Ghostty, GNOME Terminal, and KGX by app
+  id or WM_CLASS, not only by title, which keeps enrichment working for
+  X11 windows with a custom class and a plain title. This replaces the
+  earlier rule that defaulted an enriched window with no known identity to
+  Ctrl+Shift+V. Fix by Gary Lysenko (ilysenko), from
+  ilysenko/codex-desktop-linux#1532. (#203)
+- The bounded process runner no longer sleeps after every chunk while a
+  command is still producing output. Each drain stays capped and the
+  deadline is still checked every pass, so continuous output cannot starve
+  stderr or bypass the output limit. Fix by Gary Lysenko (ilysenko), from
+  ilysenko/codex-desktop-linux#1532. (#203)
+## [0.7.7] - 2026-09-30
+
+### Added
+- Window listing and exact focus on niri through `niri msg`, with direct
+  JSON IPC as a fallback when the CLI is unavailable. Socket discovery
+  matches the current Wayland display and refuses ambiguous sessions.
+  Focus is verified with a fresh window query before targeted input.
+  Window bounds account for output scaling and window offsets. Missing
+  positions stay null; unknown or mixed scaling omits bounds. (#192)
+
+## [0.7.6] - 2026-09-29
+
+### Fixed
+- Wayland `press_key` on the remote-desktop portal now sends modifiers and
+  named keys (Enter, arrows, F-keys and the rest) as keysyms, so the
+  compositor resolves them against the active keymap. With Caps Lock and
+  Control swapped, `Ctrl+A` used to press the physical Control position,
+  which toggled Caps Lock and typed `A`. It now selects all. Letters and
+  digits stay physical keycodes: mutter drops a keysym missing from the
+  current layout group, so a keysym `a` would vanish under a Hebrew or
+  Cyrillic layout, and GTK and Qt match shortcuts on those layouts by the
+  US keycode. KDE Plasma keeps keycodes for now. (#191)
+
+## [0.7.5] - 2026-09-28
+
+### Added
+- Opt-in persistence for the Wayland remote-desktop portal. Set
+  `COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP=1` to send `persist_mode=2`
+  on `RemoteDesktop.SelectDevices` and reuse the single-use `restore_token`
+  returned by `Start`. Nothing persistence-related is sent on
+  `ScreenCast.SelectSources` (that call rejects it for a remote-desktop
+  session). Pointer and keyboard sessions store separate tokens, mode
+  `0600`, under `$XDG_STATE_HOME/computer-use-linux/` or
+  `~/.local/state/computer-use-linux/`. The first grant still shows the
+  dialog. Later processes restore until the desktop revokes the grant, or
+  until the token cannot be restored, which falls back to a prompt.
+  Interface version 2 is required. Unset, behavior is unchanged. (#185)
+
+### Fixed
+- X11 `scroll` no longer follows ydotool's absolute move with a single wheel
+  event. That move warps the pointer through (0, 0). GTK 3 resets its XI2
+  scroll valuators when the pointer re-enters the window, so the one wheel
+  event only re-baselines them and the window does not move, while the tool
+  still returns success. Native X11 now sends the same notch count as XTEST
+  wheel buttons through xdotool (4 up, 5 down, 6 left, 7 right), which have
+  no scroll valuators. Wayland portal scroll is unchanged. (#184)
+
+## [0.7.4] - 2026-09-27
+
+### Fixed
+- The #167 index check no longer trusts a pid the snapshot did not match.
+  When `get_app_state` named a pid with no accessibility root plus an app
+  name, the tree came from the app-name match but was recorded under the
+  requested pid. An index from that tree then passed a click aimed at the
+  requested pid and was refused for the app that owns it. The snapshot now
+  records a pid only when its roots were selected by that pid; otherwise each
+  node is checked against its owner on the accessibility bus.
+
+## [0.7.3] - 2026-09-26
+
+### Fixed
+- `click` and `scroll` by `element_index` or selector now refuse an index from
+  another app's snapshot. `get_app_state` records the pid it snapshotted;
+  when the action's target resolves to a different pid, the call fails and
+  asks for a `get_app_state` of the target, instead of acting on the other
+  app's node and reporting `ok: true`. An untargeted snapshot mixes apps, so
+  its node is checked against the pid that owns it on the accessibility bus.
+  (#167)
+- Portal pointer input on scaled GNOME Wayland (for example 125 %) now lands
+  where it is aimed. mutter maps a stream point to `monitor.x + stream_x /
+  scale` when its layout mode is logical, which is the GNOME 50 default, so
+  logical coordinates arrived at 1/scale of the target and still reported
+  success. The pointer path reads the layout mode from
+  `org.gnome.Mutter.DisplayConfig` and sends each stream's point multiplied
+  by its monitor scale. Click, scroll, and drag share the path. Unscaled
+  monitors, physical layout mode, and other compositors are unchanged. (#169)
+- The Pi extension falls back to `computer-use-linux` on `PATH` when neither
+  `COMPUTER_USE_LINUX_BIN` nor the downloaded package binary is available.
+  Temporary extensions (`pi -e npm:@agent-sh/computer-use-linux`) are staged
+  without that binary and warned "binary not found" even with a global
+  install. The PATH lookup was dropped in the native-tools rewrite. (#170)
+- `type_text` and `press_key` no longer warn "no focused element" when the
+  focus probe merely ran out of budget. The 400-node search now reports when a
+  node, depth, or read limit stopped it, and the feedback says the input could
+  not be verified instead. With a target pid, the probe searches only that
+  app; when no AT-SPI app belongs to it (xterm, Electron without
+  `--force-renderer-accessibility`), feedback says so instead of warning or
+  reporting another app's focused widget. (#168)
 - KDE Plasma clipboard paste into xterm, uxterm, rxvt, urxvt, and koi8rxterm
   now sends Shift+Insert. Those terminals have no Ctrl+Shift+V binding by
   default, so the paste was dropped; Klipper sets the selection as well as
@@ -591,7 +1016,41 @@ pages; also bumps the MCP server's advertised version string to match.
 - Validated against GNOME 50.1 on Wayland (Ubuntu 25.10).
 - KDE / Sway / Hyprland untested — see README support matrix.
 
-[Unreleased]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.36...HEAD
+[0.7.36]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.35...v0.7.36
+[0.7.35]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.34...v0.7.35
+[0.7.34]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.33...v0.7.34
+[0.7.33]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.32...v0.7.33
+[0.7.32]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.31...v0.7.32
+[0.7.31]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.30...v0.7.31
+[0.7.30]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.29...v0.7.30
+[0.7.29]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.28...v0.7.29
+[0.7.28]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.27...v0.7.28
+[0.7.27]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.26...v0.7.27
+[0.7.26]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.25...v0.7.26
+[0.7.25]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.24...v0.7.25
+[0.7.24]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.23...v0.7.24
+[0.7.23]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.22...v0.7.23
+[0.7.22]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.21...v0.7.22
+[0.7.21]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.20...v0.7.21
+[0.7.20]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.19...v0.7.20
+[0.7.19]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.18...v0.7.19
+[0.7.18]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.17...v0.7.18
+[0.7.17]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.16...v0.7.17
+[0.7.16]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.15...v0.7.16
+[0.7.15]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.14...v0.7.15
+[0.7.14]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.13...v0.7.14
+[0.7.13]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.12...v0.7.13
+[0.7.12]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.11...v0.7.12
+[0.7.11]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.10...v0.7.11
+[0.7.10]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.9...v0.7.10
+[0.7.9]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.8...v0.7.9
+[0.7.8]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.7...v0.7.8
+[0.7.7]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.6...v0.7.7
+[0.7.6]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.5...v0.7.6
+[0.7.5]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.4...v0.7.5
+[0.7.4]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.3...v0.7.4
+[0.7.3]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/agent-sh/computer-use-linux/compare/v0.6.0...v0.7.0

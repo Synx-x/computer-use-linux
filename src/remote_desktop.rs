@@ -1,10 +1,19 @@
-use crate::{command_runner, diagnostics::hydrate_session_bus_env};
+use crate::{
+    command_runner,
+    diagnostics::hydrate_session_bus_env,
+    ei_input::{DeviceKind, EiInput, Input},
+};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use std::{
     collections::HashMap,
+    fs::{self, OpenOptions},
+    io::{self, Read, Write},
+    os::fd::AsRawFd,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock,
     },
     time::Duration,
@@ -53,16 +62,20 @@ const BTN_BACK: i32 = 0x116;
 
 #[derive(Clone)]
 pub struct PortalPointerSession {
+    ei: Option<EiInput>,
     connection: Connection,
     session_handle: OwnedObjectPath,
     streams: Vec<PortalStream>,
     desktop_layout: Option<Vec<LogicalMonitor>>,
+    /// Revalidate against KWin only, so a transient KWin failure cannot swap in kscreen.
+    layout_from_kwin: bool,
     input_lock: Arc<AsyncMutex<()>>,
     valid: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
 pub struct PortalKeyboardSession {
+    ei: Option<EiInput>,
     connection: Connection,
     session_handle: OwnedObjectPath,
     input_lock: Arc<AsyncMutex<()>>,
@@ -74,24 +87,30 @@ struct PortalStream {
     node_id: u32,
     position: Option<(i32, i32)>,
     size: Option<(i32, i32)>,
+    /// Stream pixels per logical pixel for NotifyPointerMotionAbsolute. mutter
+    /// divides stream coordinates by the monitor scale when its stage views
+    /// are scaled (logical layout mode), so a logical point must be multiplied
+    /// back; 1.0 everywhere else (#169).
+    pixel_scale: f64,
 }
 
-#[derive(Debug, Clone)]
-struct LogicalMonitor {
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    scale: f64,
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LogicalMonitor {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) scale: f64,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum PressedKey {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortalKey {
     Keysym(i32),
     Keycode(i32),
 }
 
 struct PointerReleaseGuard {
+    ei: Option<EiInput>,
     connection: Connection,
     session_handle: OwnedObjectPath,
     button: Option<i32>,
@@ -100,9 +119,10 @@ struct PointerReleaseGuard {
 }
 
 struct KeyboardReleaseGuard {
+    ei: Option<EiInput>,
     connection: Connection,
     session_handle: OwnedObjectPath,
-    pressed: Vec<PressedKey>,
+    pressed: Vec<PortalKey>,
     input_guard: Option<OwnedMutexGuard<()>>,
     valid: Arc<AtomicBool>,
 }
@@ -133,35 +153,129 @@ pub enum ScrollDirection {
 }
 
 pub async fn start_portal_pointer_session() -> Result<PortalPointerSession> {
+    match start_portal_pointer_session_inner(true).await {
+        Err(error) if error.is::<GnomeEisStartupFailure>() => {
+            eprintln!("[computer-use-linux] GNOME EIS startup failed ({error:#}); starting a fresh legacy pointer session");
+            start_portal_pointer_session_inner(false).await
+        }
+        result => result,
+    }
+}
+
+#[derive(Debug)]
+struct GnomeEisStartupFailure(String);
+impl std::fmt::Display for GnomeEisStartupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for GnomeEisStartupFailure {}
+
+async fn start_portal_pointer_session_inner(try_gnome_eis: bool) -> Result<PortalPointerSession> {
     hydrate_session_bus_env();
 
     let connection = Connection::session()
         .await
         .context("failed to connect to session bus for remote desktop portal")?;
+    let persistence = remote_desktop_persistence(&connection).await;
+    let permit = claim_restore_permit(&persistence, PortalDeviceKind::Pointer).await;
     let session_handle = create_remote_desktop_session(&connection).await?;
     let mut cleanup = PortalSessionCleanup::new(connection.clone(), session_handle.clone());
-    select_pointer_devices(&connection, &session_handle).await?;
+    select_pointer_devices(&connection, &session_handle, permit.as_ref()).await?;
     select_monitor_sources(&connection, &session_handle).await?;
-    let (devices, streams) = start_remote_desktop_session(&connection, &session_handle).await?;
-
+    let (devices, streams, restore_token) =
+        start_remote_desktop_session(&connection, &session_handle).await?;
+    // A grant with no pointer or no monitors must not be restored. The next
+    // process would skip the dialog and fail the same way.
+    let restore_token = restore_token_to_keep(
+        devices & DEVICE_POINTER != 0 && !streams.is_empty(),
+        restore_token,
+    );
     if devices & DEVICE_POINTER == 0 {
+        commit_restore_permit(permit, restore_token).await;
         bail!("remote desktop portal session started without pointer access");
     }
     if streams.is_empty() {
+        commit_restore_permit(permit, restore_token).await;
         bail!("remote desktop portal session started without any monitor streams");
     }
 
-    let desktop_layout = logical_desktop_layout().await;
+    let kwin_layout = kwin_desktop_layout().await;
+    let layout_from_kwin = kwin_layout.is_some();
+    let desktop_layout = match kwin_layout {
+        Some(layout) => Some(layout),
+        None => logical_desktop_layout().await,
+    };
+    let mut streams = streams;
+    if env_token_contains("XDG_CURRENT_DESKTOP", "gnome")
+        && mutter_stage_views_scaled(&connection).await
+    {
+        assign_stream_pixel_scales(&mut streams, desktop_layout.as_deref());
+    }
+    let gnome_eis = try_gnome_eis
+        && env_token_contains("XDG_CURRENT_DESKTOP", "gnome")
+        && streams.iter().any(|stream| stream.pixel_scale > 1.0);
+    let ei = match portal_eis_input(&connection, &session_handle, DeviceKind::Pointer, gnome_eis)
+        .await
+    {
+        Ok(ei) => ei,
+        Err(error) if gnome_eis => {
+            // ConnectToEIS may already have upgraded this session, including
+            // after a lost reply. Notify* is then forbidden. No input was sent;
+            // close it before opening a legacy session. Retain the grant's
+            // restore token so persistence can avoid another consent dialog.
+            let _ = tokio::time::timeout(
+                RELEASE_TIMEOUT,
+                close_portal_session(&connection, &session_handle),
+            )
+            .await;
+            cleanup.disarm();
+            commit_restore_permit(permit, restore_token).await;
+            return Err(anyhow::Error::new(GnomeEisStartupFailure(format!(
+                "{error:#}"
+            ))));
+        }
+        Err(error) => {
+            // EIS setup failed after Start produced a restore token (for
+            // example on COSMIC, where there is no GNOME EIS fallback path).
+            // Retain the grant's restore token so persistence can avoid
+            // another consent dialog, mirroring the GNOME arm above and the
+            // early bail-outs after Start.
+            commit_restore_permit(permit, restore_token).await;
+            return Err(error);
+        }
+    };
+    if ei.is_some() {
+        // EIS takes global logical coordinates on COSMIC and GNOME. Stream
+        // rectangles select outputs; the D-Bus stream pixel scale is unused.
+        normalize_eis_streams(&mut streams, desktop_layout.as_deref());
+    }
+    commit_restore_permit(permit, restore_token).await;
     cleanup.disarm();
 
     Ok(PortalPointerSession {
+        ei,
         connection,
         session_handle,
         streams,
         desktop_layout,
+        layout_from_kwin,
         input_lock: portal_input_lock(),
         valid: Arc::new(AtomicBool::new(true)),
     })
+}
+
+fn normalize_eis_streams(streams: &mut [PortalStream], layout: Option<&[LogicalMonitor]>) {
+    for stream in streams {
+        if let Some(monitor) = layout.and_then(|layout| {
+            layout
+                .iter()
+                .find(|monitor| stream.position == Some((monitor.x, monitor.y)))
+        }) {
+            stream.size = Some((monitor.width, monitor.height));
+            stream.pixel_scale = 1.0;
+        }
+    }
 }
 
 pub async fn start_portal_keyboard_session() -> Result<PortalKeyboardSession> {
@@ -170,17 +284,24 @@ pub async fn start_portal_keyboard_session() -> Result<PortalKeyboardSession> {
     let connection = Connection::session()
         .await
         .context("failed to connect to session bus for remote desktop portal")?;
+    let persistence = remote_desktop_persistence(&connection).await;
+    let permit = claim_restore_permit(&persistence, PortalDeviceKind::Keyboard).await;
     let session_handle = create_remote_desktop_session(&connection).await?;
     let mut cleanup = PortalSessionCleanup::new(connection.clone(), session_handle.clone());
-    select_keyboard_devices(&connection, &session_handle).await?;
-    let (devices, _) = start_remote_desktop_session(&connection, &session_handle).await?;
+    select_keyboard_devices(&connection, &session_handle, permit.as_ref()).await?;
+    let (devices, _, restore_token) =
+        start_remote_desktop_session(&connection, &session_handle).await?;
+    let restore_token = restore_token_to_keep(devices & DEVICE_KEYBOARD != 0, restore_token);
+    commit_restore_permit(permit, restore_token).await;
 
     if devices & DEVICE_KEYBOARD == 0 {
         bail!("remote desktop portal session started without keyboard access");
     }
+    let ei = portal_eis_input(&connection, &session_handle, DeviceKind::Keyboard, false).await?;
     cleanup.disarm();
 
     Ok(PortalKeyboardSession {
+        ei,
         connection,
         session_handle,
         input_lock: portal_input_lock(),
@@ -193,7 +314,16 @@ fn portal_input_lock() -> Arc<AsyncMutex<()>> {
     Arc::clone(INPUT_LOCK.get_or_init(|| Arc::new(AsyncMutex::new(()))))
 }
 
-async fn logical_desktop_layout() -> Option<Vec<LogicalMonitor>> {
+pub(crate) async fn kwin_desktop_layout() -> Option<Vec<LogicalMonitor>> {
+    if !env_token_contains("XDG_CURRENT_DESKTOP", "kde")
+        && !env_token_contains("XDG_CURRENT_DESKTOP", "plasma")
+    {
+        return None;
+    }
+    crate::windowing::backends::kwin::output_layout().await.ok()
+}
+
+pub(crate) async fn logical_desktop_layout() -> Option<Vec<LogicalMonitor>> {
     if env_token_contains("XDG_CURRENT_DESKTOP", "gnome") {
         if let Some(layout) = crate::windowing::backends::gnome::extension_monitor_layout()
             .await
@@ -283,6 +413,11 @@ async fn logical_desktop_layout() -> Option<Vec<LogicalMonitor>> {
             {
                 return Some(layout);
             }
+        }
+    }
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        if let Some(layout) = crate::wlr_outputs::wlr_output_layout().await {
+            return Some(layout);
         }
     }
 
@@ -498,7 +633,12 @@ pub async fn click(
 ) -> Result<()> {
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_current_layout().await?;
-    let proxy = remote_desktop_proxy(&session.connection).await?;
+    let proxy = input_proxy(
+        &session.connection,
+        session.ei.clone(),
+        session.streams.clone(),
+    )
+    .await?;
     let mut release_guard = PointerReleaseGuard::new(session, input_guard);
     let (stream_id, x, y) = session.map_absolute_point(x, y)?;
     notify_pointer_motion_absolute(&proxy, &session.session_handle, stream_id, x, y).await?;
@@ -536,7 +676,12 @@ pub async fn scroll(
     } else {
         session.ensure_valid()?;
     }
-    let proxy = remote_desktop_proxy(&session.connection).await?;
+    let proxy = input_proxy(
+        &session.connection,
+        session.ei.clone(),
+        session.streams.clone(),
+    )
+    .await?;
     if let Some((x, y)) = target_point {
         let (stream_id, x, y) = session.map_absolute_point(x, y)?;
         notify_pointer_motion_absolute(&proxy, &session.session_handle, stream_id, x, y).await?;
@@ -546,21 +691,16 @@ pub async fn scroll(
     notify_pointer_axis_discrete(&proxy, &session.session_handle, axis, steps).await
 }
 
-/// Native portal discrete-axis polarity for `NotifyPointerAxisDiscrete`.
+/// Wayland axis signs for `NotifyPointerAxisDiscrete`: negative means up/left,
+/// positive means down/right. Mutter converts these signs directly to scroll
+/// directions, and KDE's discrete portal path forwards them unchanged. The
+/// signs therefore differ from ydotool's `REL_WHEEL` convention.
 ///
-/// Positive vertical steps mean "scroll up" (same convention as ydotool
-/// `mousemove --wheel` and Linux `REL_WHEEL`). xdg-desktop-portal-kde's
-/// discrete path forwards the signed step without the vertical negation its
-/// continuous path applies, so on Plasma the portal must invert vertical
-/// steps to keep `direction: "up"|"down"` matching viewport motion.
-/// Horizontal is left unchanged (KDE only special-cases continuous vertical).
-///
-/// Override with `COMPUTER_USE_LINUX_PORTAL_SCROLL_INVERT=1|0|true|false`.
+/// `COMPUTER_USE_LINUX_PORTAL_SCROLL_INVERT=1` explicitly reverses only vertical
+/// scrolling. It is not needed for either GNOME or KDE Plasma by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PortalScrollPolarity {
-    /// Default / GNOME / generic: match ydotool / REL_WHEEL signs.
     Standard,
-    /// Invert vertical discrete steps (KDE Plasma portal discrete path).
     InvertVertical,
 }
 
@@ -583,18 +723,7 @@ fn portal_scroll_polarity() -> PortalScrollPolarity {
         }
     }
 
-    if desktop_env_is_kde_plasma() {
-        PortalScrollPolarity::InvertVertical
-    } else {
-        PortalScrollPolarity::Standard
-    }
-}
-
-fn desktop_env_is_kde_plasma() -> bool {
-    env_token_contains("XDG_CURRENT_DESKTOP", "kde")
-        || env_token_contains("XDG_CURRENT_DESKTOP", "plasma")
-        || env_token_contains("DESKTOP_SESSION", "plasma")
-        || env_token_contains("DESKTOP_SESSION", "kde")
+    PortalScrollPolarity::Standard
 }
 
 fn env_token_contains(key: &str, needle: &str) -> bool {
@@ -615,10 +744,10 @@ pub(crate) fn portal_scroll_axis_steps(
 ) -> (u32, i32) {
     let magnitude = steps.max(1);
     let (axis, standard_signed) = match direction {
-        ScrollDirection::Up => (AXIS_VERTICAL, magnitude),
-        ScrollDirection::Down => (AXIS_VERTICAL, -magnitude),
-        ScrollDirection::Left => (AXIS_HORIZONTAL, magnitude),
-        ScrollDirection::Right => (AXIS_HORIZONTAL, -magnitude),
+        ScrollDirection::Up => (AXIS_VERTICAL, -magnitude),
+        ScrollDirection::Down => (AXIS_VERTICAL, magnitude),
+        ScrollDirection::Left => (AXIS_HORIZONTAL, -magnitude),
+        ScrollDirection::Right => (AXIS_HORIZONTAL, magnitude),
     };
 
     let signed = match (polarity, axis) {
@@ -637,10 +766,24 @@ pub async fn drag(
 ) -> Result<()> {
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_current_layout().await?;
-    let proxy = remote_desktop_proxy(&session.connection).await?;
+    let proxy = input_proxy(
+        &session.connection,
+        session.ei.clone(),
+        session.streams.clone(),
+    )
+    .await?;
     let mut release_guard = PointerReleaseGuard::new(session, input_guard);
+    let start = (start_x, start_y);
     let (start_stream, start_x, start_y) = session.map_absolute_point(start_x, start_y)?;
-    let (end_stream, end_x, end_y) = session.map_absolute_point(end_x, end_y)?;
+    // Endpoints must be shared. Intermediate motion may cross a monitor gap;
+    // project it onto the nearest shared stream instead of cancelling consent.
+    session.map_absolute_point(end_x, end_y)?;
+    let points = crate::pointer_path::drag_points(start, (end_x, end_y))
+        .map(|point| {
+            drag_point_on_shared_stream(&session.streams, point)
+                .context("remote desktop portal has no usable stream for drag motion")
+        })
+        .collect::<Result<Vec<_>>>()?;
     notify_pointer_motion_absolute(
         &proxy,
         &session.session_handle,
@@ -658,9 +801,10 @@ pub async fn drag(
     )
     .await?;
     tokio::time::sleep(Duration::from_millis(35)).await;
-    notify_pointer_motion_absolute(&proxy, &session.session_handle, end_stream, end_x, end_y)
-        .await?;
-    tokio::time::sleep(Duration::from_millis(35)).await;
+    for (stream, x, y) in points {
+        notify_pointer_motion_absolute(&proxy, &session.session_handle, stream, x, y).await?;
+        tokio::time::sleep(crate::pointer_path::DRAG_STEP_DELAY).await;
+    }
     notify_pointer_button(
         &proxy,
         &session.session_handle,
@@ -678,10 +822,10 @@ pub async fn type_text_with_keysyms(
 ) -> Result<()> {
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_valid()?;
-    let proxy = remote_desktop_proxy(&session.connection).await?;
+    let proxy = input_proxy(&session.connection, session.ei.clone(), Vec::new()).await?;
     let mut release_guard = KeyboardReleaseGuard::new(session, input_guard);
     for keysym in keysyms {
-        release_guard.push(PressedKey::Keysym(*keysym));
+        release_guard.push(PortalKey::Keysym(*keysym));
         notify_keyboard_keysym(&proxy, &session.session_handle, *keysym, KEY_PRESSED).await?;
         tokio::time::sleep(Duration::from_millis(5)).await;
         notify_keyboard_keysym(&proxy, &session.session_handle, *keysym, KEY_RELEASED).await?;
@@ -696,21 +840,33 @@ pub async fn press_keycode_chord(
     modifiers: &[i32],
     keycode: i32,
 ) -> Result<()> {
+    let modifiers: Vec<PortalKey> = modifiers.iter().copied().map(PortalKey::Keycode).collect();
+    press_key_chord(session, &modifiers, PortalKey::Keycode(keycode)).await
+}
+
+/// Press `key` while holding `modifiers`. Keysyms are resolved by the
+/// compositor against the live keymap, so remapped modifiers still act as
+/// the requested modifier; keycodes are physical positions.
+pub async fn press_key_chord(
+    session: &PortalKeyboardSession,
+    modifiers: &[PortalKey],
+    key: PortalKey,
+) -> Result<()> {
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_valid()?;
-    let proxy = remote_desktop_proxy(&session.connection).await?;
+    let proxy = input_proxy(&session.connection, session.ei.clone(), Vec::new()).await?;
     let mut release_guard = KeyboardReleaseGuard::new(session, input_guard);
     for modifier in modifiers {
-        release_guard.push(PressedKey::Keycode(*modifier));
-        notify_keyboard_keycode(&proxy, &session.session_handle, *modifier, KEY_PRESSED).await?;
+        release_guard.push(*modifier);
+        notify_keyboard_key(&proxy, &session.session_handle, *modifier, KEY_PRESSED).await?;
     }
-    release_guard.push(PressedKey::Keycode(keycode));
-    notify_keyboard_keycode(&proxy, &session.session_handle, keycode, KEY_PRESSED).await?;
+    release_guard.push(key);
+    notify_keyboard_key(&proxy, &session.session_handle, key, KEY_PRESSED).await?;
     tokio::time::sleep(Duration::from_millis(35)).await;
-    notify_keyboard_keycode(&proxy, &session.session_handle, keycode, KEY_RELEASED).await?;
+    notify_keyboard_key(&proxy, &session.session_handle, key, KEY_RELEASED).await?;
     release_guard.pop();
     for modifier in modifiers.iter().rev() {
-        notify_keyboard_keycode(&proxy, &session.session_handle, *modifier, KEY_RELEASED).await?;
+        notify_keyboard_key(&proxy, &session.session_handle, *modifier, KEY_RELEASED).await?;
         release_guard.pop();
     }
     Ok(())
@@ -719,6 +875,7 @@ pub async fn press_keycode_chord(
 impl PointerReleaseGuard {
     fn new(session: &PortalPointerSession, input_guard: OwnedMutexGuard<()>) -> Self {
         Self {
+            ei: session.ei.clone(),
             connection: session.connection.clone(),
             session_handle: session.session_handle.clone(),
             button: None,
@@ -744,11 +901,12 @@ impl Drop for PointerReleaseGuard {
         };
         self.valid.store(false, Ordering::Release);
         let connection = self.connection.clone();
+        let ei = self.ei.clone();
         let session_handle = self.session_handle.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 let _ = tokio::time::timeout(RELEASE_TIMEOUT, async {
-                    if let Ok(proxy) = remote_desktop_proxy(&connection).await {
+                    if let Ok(proxy) = input_proxy(&connection, ei, Vec::new()).await {
                         let _ = notify_pointer_button(
                             &proxy,
                             &session_handle,
@@ -773,6 +931,7 @@ impl Drop for PointerReleaseGuard {
 impl KeyboardReleaseGuard {
     fn new(session: &PortalKeyboardSession, input_guard: OwnedMutexGuard<()>) -> Self {
         Self {
+            ei: session.ei.clone(),
             connection: session.connection.clone(),
             session_handle: session.session_handle.clone(),
             pressed: Vec::new(),
@@ -781,7 +940,7 @@ impl KeyboardReleaseGuard {
         }
     }
 
-    fn push(&mut self, key: PressedKey) {
+    fn push(&mut self, key: PortalKey) {
         self.pressed.push(key);
     }
 
@@ -831,33 +990,16 @@ impl Drop for KeyboardReleaseGuard {
         }
         self.valid.store(false, Ordering::Release);
         let connection = self.connection.clone();
+        let ei = self.ei.clone();
         let session_handle = self.session_handle.clone();
         let pressed = std::mem::take(&mut self.pressed);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 let _ = tokio::time::timeout(RELEASE_TIMEOUT, async {
-                    if let Ok(proxy) = remote_desktop_proxy(&connection).await {
+                    if let Ok(proxy) = input_proxy(&connection, ei, Vec::new()).await {
                         for key in pressed.into_iter().rev() {
-                            match key {
-                                PressedKey::Keysym(keysym) => {
-                                    let _ = notify_keyboard_keysym(
-                                        &proxy,
-                                        &session_handle,
-                                        keysym,
-                                        KEY_RELEASED,
-                                    )
-                                    .await;
-                                }
-                                PressedKey::Keycode(keycode) => {
-                                    let _ = notify_keyboard_keycode(
-                                        &proxy,
-                                        &session_handle,
-                                        keycode,
-                                        KEY_RELEASED,
-                                    )
-                                    .await;
-                                }
-                            }
+                            let _ = notify_keyboard_key(&proxy, &session_handle, key, KEY_RELEASED)
+                                .await;
                         }
                     }
                 })
@@ -899,9 +1041,12 @@ impl PortalPointerSession {
             .desktop_layout
             .as_deref()
             .context("remote desktop portal session has no authoritative monitor layout")?;
-        let current = logical_desktop_layout()
-            .await
-            .context("could not revalidate the current monitor layout")?;
+        let current = if self.layout_from_kwin {
+            kwin_desktop_layout().await
+        } else {
+            logical_desktop_layout().await
+        }
+        .context("could not revalidate the current monitor layout")?;
         if !same_monitor_layout(expected, &current) {
             self.invalidate_and_close();
             bail!("desktop monitor layout changed after the remote desktop portal session started");
@@ -1080,6 +1225,33 @@ fn map_capture_axis(value: i32, capture_size: u32, target_origin: i64, target_si
         .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
+fn drag_point_on_shared_stream(
+    streams: &[PortalStream],
+    point: (i32, i32),
+) -> Option<(u32, f64, f64)> {
+    streams
+        .iter()
+        .filter_map(|stream| {
+            let (x, y) = stream.position?;
+            let (width, height) = stream.size?;
+            if width <= 0 || height <= 0 {
+                return None;
+            }
+            let projected = (
+                i64::from(point.0).clamp(i64::from(x), i64::from(x) + i64::from(width) - 1) as i32,
+                i64::from(point.1).clamp(i64::from(y), i64::from(y) + i64::from(height) - 1) as i32,
+            );
+            let dx = i128::from(point.0) - i128::from(projected.0);
+            let dy = i128::from(point.1) - i128::from(projected.1);
+            Some((
+                dx * dx + dy * dy,
+                stream.relative_point(projected.0, projected.1),
+            ))
+        })
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, point)| point)
+}
+
 impl PortalStream {
     fn contains_global_point(&self, x: i32, y: i32) -> bool {
         let Some((stream_x, stream_y)) = self.position else {
@@ -1088,14 +1260,19 @@ impl PortalStream {
         let Some((width, height)) = self.size else {
             return false;
         };
-        x >= stream_x && y >= stream_y && x < stream_x + width && y < stream_y + height
+        width > 0
+            && height > 0
+            && x >= stream_x
+            && y >= stream_y
+            && i64::from(x) < i64::from(stream_x) + i64::from(width)
+            && i64::from(y) < i64::from(stream_y) + i64::from(height)
     }
 
     fn relative_point(&self, x: i32, y: i32) -> (u32, f64, f64) {
         let (stream_x, stream_y) = self.position.unwrap_or((0, 0));
         let (width, height) = self.size.unwrap_or((i32::MAX, i32::MAX));
-        let rel_x = (x - stream_x).clamp(0, width.saturating_sub(1)) as f64;
-        let rel_y = (y - stream_y).clamp(0, height.saturating_sub(1)) as f64;
+        let rel_x = (x - stream_x).clamp(0, width.saturating_sub(1)) as f64 * self.pixel_scale;
+        let rel_y = (y - stream_y).clamp(0, height.saturating_sub(1)) as f64 * self.pixel_scale;
         (self.node_id, rel_x, rel_y)
     }
 }
@@ -1123,6 +1300,543 @@ impl PointerButton {
             Self::Forward => BTN_FORWARD,
             Self::Back => BTN_BACK,
         }
+    }
+}
+
+const PERSIST_REMOTE_DESKTOP_ENV: &str = "COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP";
+/// `SelectDevices` persist_mode: keep the grant until the user revokes it.
+const PERSIST_MODE_UNTIL_REVOKED: u32 = 2;
+/// `persist_mode` and `restore_token` were added in version 2.
+const REMOTE_DESKTOP_PERSIST_VERSION: u32 = 2;
+const RESTORE_TOKEN_MAX_LEN: usize = 4096;
+/// How long a second process waits for the restore-token lock.
+///
+/// Long enough for another process to finish a silent restore. Short enough
+/// that an open portal dialog, or a stopped holder, cannot stall input.
+const RESTORE_LOCK_WAIT: Duration = Duration::from_secs(3);
+const RESTORE_LOCK_POLL: Duration = Duration::from_millis(20);
+
+#[derive(Clone, Copy)]
+enum PortalDeviceKind {
+    Pointer,
+    Keyboard,
+}
+
+impl PortalDeviceKind {
+    fn token_file_name(self) -> &'static str {
+        match self {
+            Self::Pointer => "remote-desktop-pointer.token",
+            Self::Keyboard => "remote-desktop-keyboard.token",
+        }
+    }
+
+    fn lock_file_name(self) -> &'static str {
+        match self {
+            Self::Pointer => "remote-desktop-pointer.lock",
+            Self::Keyboard => "remote-desktop-keyboard.lock",
+        }
+    }
+}
+
+enum RemoteDesktopPersistence {
+    Off,
+    On,
+}
+
+impl RemoteDesktopPersistence {
+    fn is_on(&self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
+enum ParsedRestoreToken {
+    Absent,
+    Usable(String),
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeviceSelectPersistence {
+    persist_mode: Option<u32>,
+    restore_token: Option<String>,
+}
+
+/// Exclusive hold on one device kind's restore token.
+///
+/// Pointer and keyboard are separate portal sessions (different device
+/// masks, and only the pointer session selects monitors), so they do not
+/// share a token. The token is single-use: the lock is held from the read
+/// through `Start`, then the file is replaced. Waiting for a busy lock is
+/// bounded. `_lock` is unread on purpose.
+struct RestorePermit {
+    _lock: fs::File,
+    restore_token: Option<String>,
+    directory: PathBuf,
+    kind: PortalDeviceKind,
+}
+
+impl RestorePermit {
+    async fn acquire(kind: PortalDeviceKind) -> io::Result<Self> {
+        match tokio::task::spawn_blocking(move || Self::acquire_blocking(kind)).await {
+            Ok(result) => result,
+            Err(error) => Err(io::Error::other(error)),
+        }
+    }
+
+    fn acquire_blocking(kind: PortalDeviceKind) -> io::Result<Self> {
+        let directory = remote_desktop_state_dir_from_env()?;
+        Self::acquire_in(&directory, kind)
+    }
+
+    fn acquire_in(directory: &Path, kind: PortalDeviceKind) -> io::Result<Self> {
+        Self::acquire_in_for(directory, kind, RESTORE_LOCK_WAIT)
+    }
+
+    fn acquire_in_for(
+        directory: &Path,
+        kind: PortalDeviceKind,
+        wait: Duration,
+    ) -> io::Result<Self> {
+        ensure_private_dir(directory)?;
+        let lock = open_lock_file(&directory.join(kind.lock_file_name()))?;
+        lock_exclusive(&lock, wait)?;
+        let restore_token = read_token_file(&directory.join(kind.token_file_name()))?;
+        Ok(Self {
+            _lock: lock,
+            restore_token,
+            directory: directory.to_path_buf(),
+            kind,
+        })
+    }
+
+    fn token(&self) -> Option<&str> {
+        self.restore_token.as_deref()
+    }
+
+    fn commit(self, parsed: ParsedRestoreToken) -> io::Result<()> {
+        let token = match parsed {
+            ParsedRestoreToken::Usable(token) if acceptable_restore_token(&token) => Some(token),
+            _ => None,
+        };
+        write_token_file(&self.directory, self.kind, token.as_deref())
+    }
+}
+
+fn device_select_persistence(
+    persist: bool,
+    restore_token: Option<&str>,
+) -> DeviceSelectPersistence {
+    if !persist {
+        return DeviceSelectPersistence {
+            persist_mode: None,
+            restore_token: None,
+        };
+    }
+    DeviceSelectPersistence {
+        persist_mode: Some(PERSIST_MODE_UNTIL_REVOKED),
+        restore_token: restore_token
+            .filter(|token| acceptable_restore_token(token))
+            .map(ToString::to_string),
+    }
+}
+
+fn acceptable_restore_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= RESTORE_TOKEN_MAX_LEN
+        && !token
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+fn restore_token_to_keep(granted: bool, parsed: ParsedRestoreToken) -> ParsedRestoreToken {
+    if granted {
+        parsed
+    } else {
+        ParsedRestoreToken::Absent
+    }
+}
+
+fn parse_restore_token(results: &HashMap<String, OwnedValue>) -> ParsedRestoreToken {
+    let Some(value) = results.get("restore_token") else {
+        return ParsedRestoreToken::Absent;
+    };
+    let Ok(cloned) = value.try_clone() else {
+        return ParsedRestoreToken::Rejected;
+    };
+    match String::try_from(cloned) {
+        Ok(token) if acceptable_restore_token(&token) => ParsedRestoreToken::Usable(token),
+        _ => ParsedRestoreToken::Rejected,
+    }
+}
+
+async fn remote_desktop_persistence(connection: &Connection) -> RemoteDesktopPersistence {
+    if std::env::var(PERSIST_REMOTE_DESKTOP_ENV).ok().as_deref() != Some("1") {
+        return RemoteDesktopPersistence::Off;
+    }
+    match remote_desktop_interface_version(connection).await {
+        Ok(version) if version >= REMOTE_DESKTOP_PERSIST_VERSION => RemoteDesktopPersistence::On,
+        Ok(version) => {
+            warn_persist_disabled_once(&format!(
+                "RemoteDesktop version {version} does not support persist_mode (need {REMOTE_DESKTOP_PERSIST_VERSION})"
+            ));
+            RemoteDesktopPersistence::Off
+        }
+        Err(error) => {
+            warn_persist_disabled_once(&format!(
+                "could not read RemoteDesktop version ({error:#})"
+            ));
+            RemoteDesktopPersistence::Off
+        }
+    }
+}
+
+async fn remote_desktop_interface_version(connection: &Connection) -> Result<u32> {
+    let proxy = remote_desktop_proxy(connection).await?;
+    tokio::time::timeout(PORTAL_CALL_TIMEOUT, proxy.get_property::<u32>("version"))
+        .await
+        .context("RemoteDesktop version property timed out")?
+        .context("RemoteDesktop version property failed")
+}
+
+/// Whether the session bus positively has no RemoteDesktop portal.
+pub(crate) async fn remote_desktop_portal_missing() -> bool {
+    hydrate_session_bus_env();
+    let Ok(address) = zbus::Address::session() else {
+        return false;
+    };
+    remote_desktop_portal_missing_at(address).await
+}
+
+/// Only an answer from a running bus proves absence: the bus reports that no
+/// portal service is installed, or the portal object does not export the
+/// interface (xdg-desktop-portal-wlr implements only Screenshot and
+/// ScreenCast). A bus socket that is missing or refuses connections may
+/// belong to a bus that has not started yet or is restarting, and a timeout
+/// may be a slow portal. Those keep the portal path, which reports its own
+/// error.
+async fn remote_desktop_portal_missing_at(address: zbus::Address) -> bool {
+    let connect = async { zbus::connection::Builder::address(address)?.build().await };
+    let Ok(Ok(connection)) = tokio::time::timeout(PORTAL_CALL_TIMEOUT, connect).await else {
+        return false;
+    };
+    let reply = tokio::time::timeout(
+        PORTAL_CALL_TIMEOUT,
+        connection.call_method(
+            Some(PORTAL_DESKTOP_SERVICE),
+            PORTAL_DESKTOP_PATH,
+            Some("org.freedesktop.DBus.Introspectable"),
+            "Introspect",
+            &(),
+        ),
+    )
+    .await;
+    match reply {
+        Ok(Ok(message)) => message
+            .body()
+            .deserialize::<String>()
+            .is_ok_and(|xml| lacks_interface(&xml, PORTAL_REMOTE_DESKTOP_INTERFACE)),
+        Ok(Err(zbus::Error::MethodError(name, _, _))) => {
+            name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown"
+        }
+        _ => false,
+    }
+}
+
+/// True only for introspection that parses and does not list `interface`.
+fn lacks_interface(introspection: &str, interface: &str) -> bool {
+    zbus_xml::Node::try_from(introspection).is_ok_and(|node| {
+        !node
+            .interfaces()
+            .iter()
+            .any(|item| item.name().as_str() == interface)
+    })
+}
+
+async fn claim_restore_permit(
+    persistence: &RemoteDesktopPersistence,
+    kind: PortalDeviceKind,
+) -> Option<RestorePermit> {
+    if !persistence.is_on() {
+        return None;
+    }
+    match RestorePermit::acquire(kind).await {
+        Ok(permit) => Some(permit),
+        Err(error) => {
+            warn_persist_store_once(&error);
+            None
+        }
+    }
+}
+
+async fn commit_restore_permit(permit: Option<RestorePermit>, parsed: ParsedRestoreToken) {
+    let Some(permit) = permit else {
+        return;
+    };
+    if matches!(parsed, ParsedRestoreToken::Rejected) {
+        warn_rejected_restore_token_once();
+    }
+    let joined = tokio::task::spawn_blocking(move || permit.commit(parsed)).await;
+    match joined {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn_persist_commit_once(&error),
+        Err(error) => warn_persist_commit_once(&io::Error::other(error)),
+    }
+}
+
+fn warn_persist_disabled_once(reason: &str) {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        eprintln!("[computer-use-linux] remote desktop persistence disabled: {reason}");
+    }
+}
+
+fn warn_persist_store_once(error: &io::Error) {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        eprintln!(
+            "[computer-use-linux] remote desktop persistence disabled: could not open the restore-token store ({error})"
+        );
+    }
+}
+
+fn warn_persist_commit_once(error: &io::Error) {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        eprintln!("[computer-use-linux] could not store the remote desktop restore token: {error}");
+    }
+}
+
+fn warn_rejected_restore_token_once() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        eprintln!(
+            "[computer-use-linux] RemoteDesktop returned a restore token this process will not store (empty, too long, or it contains whitespace or control characters). The next portal session will prompt again."
+        );
+    }
+}
+
+fn remote_desktop_state_dir_from_env() -> io::Result<PathBuf> {
+    remote_desktop_state_dir(
+        std::env::var("XDG_STATE_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no XDG state directory is available for the restore token",
+        )
+    })
+}
+
+fn remote_desktop_state_dir(xdg_state_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(path) = absolute_dir_component(xdg_state_home) {
+        return Some(path.join("computer-use-linux"));
+    }
+    absolute_dir_component(home).map(|path| path.join(".local/state/computer-use-linux"))
+}
+
+fn absolute_dir_component(value: Option<&str>) -> Option<PathBuf> {
+    let value = value.map(str::trim).filter(|value| !value.is_empty())?;
+    let path = PathBuf::from(value);
+    path.is_absolute().then_some(path)
+}
+
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "restore-token directory is a symlink",
+            ));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "restore-token path is not a directory",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(path)?;
+        }
+        Err(error) => return Err(error),
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "restore-token path is not a private directory",
+        ));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "could not restrict the restore-token directory to mode 0700",
+        ));
+    }
+    Ok(())
+}
+
+fn open_lock_file(path: &Path) -> io::Result<fs::File> {
+    match open_lock_file_once(path) {
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            fs::remove_file(path)?;
+            open_lock_file_once(path)
+        }
+        other => other,
+    }
+}
+
+fn open_lock_file_once(path: &Path) -> io::Result<fs::File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "restore-token lock is not a private file",
+        ));
+    }
+    Ok(file)
+}
+
+fn lock_exclusive(file: &fs::File, wait: Duration) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        // SAFETY: `file` owns this fd. LOCK_NB returns instead of waiting
+        // inside the kernel, so a stopped holder cannot block this call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if !flock_would_block(&error) {
+            return Err(error);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for the restore-token lock",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        std::thread::sleep(RESTORE_LOCK_POLL.min(remaining));
+    }
+}
+
+fn flock_would_block(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+        || error.raw_os_error() == Some(libc::EAGAIN)
+        || error.raw_os_error() == Some(libc::EWOULDBLOCK)
+}
+
+fn read_token_file(path: &Path) -> io::Result<Option<String>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            remove_token_file(path)?;
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let token = read_private_token(file)?;
+    if token.is_none() {
+        remove_token_file(path)?;
+    }
+    Ok(token)
+}
+
+fn read_private_token(file: fs::File) -> io::Result<Option<String>> {
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.permissions().mode() & 0o077 != 0 {
+        return Ok(None);
+    }
+    let mut buf = Vec::new();
+    file.take((RESTORE_TOKEN_MAX_LEN as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    match String::from_utf8(buf) {
+        Ok(token) if acceptable_restore_token(&token) => Ok(Some(token)),
+        _ => Ok(None),
+    }
+}
+
+fn write_token_file(
+    directory: &Path,
+    kind: PortalDeviceKind,
+    token: Option<&str>,
+) -> io::Result<()> {
+    let path = directory.join(kind.token_file_name());
+    let Some(token) = token else {
+        return remove_token_file(&path);
+    };
+    let tmp = temp_token_path(directory, kind);
+    if let Err(error) = write_private_file(&tmp, token.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let mode = fs::symlink_metadata(&path)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        remove_token_file(&path)?;
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "restore token was not private after replace",
+        ));
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn temp_token_path(directory: &Path, kind: PortalDeviceKind) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+    directory.join(format!(
+        ".{}.{}.{nonce}.tmp",
+        kind.token_file_name(),
+        std::process::id()
+    ))
+}
+
+fn remove_token_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -1162,12 +1876,27 @@ async fn create_remote_desktop_session(connection: &Connection) -> Result<OwnedO
         .context("RemoteDesktop session_handle was not a valid object path")
 }
 
-async fn select_pointer_devices(connection: &Connection, session: &OwnedObjectPath) -> Result<()> {
-    select_devices(connection, session, DEVICE_POINTER, "rd_devices").await
+async fn select_pointer_devices(
+    connection: &Connection,
+    session: &OwnedObjectPath,
+    permit: Option<&RestorePermit>,
+) -> Result<()> {
+    select_devices(connection, session, DEVICE_POINTER, "rd_devices", permit).await
 }
 
-async fn select_keyboard_devices(connection: &Connection, session: &OwnedObjectPath) -> Result<()> {
-    select_devices(connection, session, DEVICE_KEYBOARD, "rd_keyboard_devices").await
+async fn select_keyboard_devices(
+    connection: &Connection,
+    session: &OwnedObjectPath,
+    permit: Option<&RestorePermit>,
+) -> Result<()> {
+    select_devices(
+        connection,
+        session,
+        DEVICE_KEYBOARD,
+        "rd_keyboard_devices",
+        permit,
+    )
+    .await
 }
 
 async fn select_devices(
@@ -1175,16 +1904,25 @@ async fn select_devices(
     session: &OwnedObjectPath,
     device_types: u32,
     request_prefix: &str,
+    permit: Option<&RestorePermit>,
 ) -> Result<()> {
     let remote_proxy = remote_desktop_proxy(connection).await?;
     let (request_path, mut response_stream) =
         portal_request_stream(connection, request_prefix).await?;
+    let requested =
+        device_select_persistence(permit.is_some(), permit.and_then(RestorePermit::token));
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
     options.insert(
         "handle_token",
         Value::from(last_path_component(&request_path)),
     );
     options.insert("types", Value::from(device_types));
+    if let Some(mode) = requested.persist_mode {
+        options.insert("persist_mode", Value::from(mode));
+    }
+    if let Some(token) = requested.restore_token.as_deref() {
+        options.insert("restore_token", Value::from(token));
+    }
 
     let handle: OwnedObjectPath = tokio::time::timeout(
         PORTAL_CALL_TIMEOUT,
@@ -1201,18 +1939,25 @@ async fn select_devices(
     Ok(())
 }
 
+fn insert_screencast_source_options<'a>(
+    options: &mut HashMap<&'a str, Value<'a>>,
+    handle_token: &'a str,
+) {
+    options.insert("handle_token", Value::from(handle_token));
+    options.insert("types", Value::from(SOURCE_MONITOR));
+    options.insert("multiple", Value::from(true));
+    options.insert("cursor_mode", Value::from(CURSOR_MODE_HIDDEN));
+}
+
 async fn select_monitor_sources(connection: &Connection, session: &OwnedObjectPath) -> Result<()> {
     let screencast_proxy = screencast_proxy(connection).await?;
     let (request_path, mut response_stream) =
         portal_request_stream(connection, "rd_sources").await?;
+    // Persistence stays on RemoteDesktop.SelectDevices. persist_mode or
+    // restore_token here makes the portal reject the call: "Remote desktop
+    // sessions cannot persist".
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
-    options.insert(
-        "handle_token",
-        Value::from(last_path_component(&request_path)),
-    );
-    options.insert("types", Value::from(SOURCE_MONITOR));
-    options.insert("multiple", Value::from(true));
-    options.insert("cursor_mode", Value::from(CURSOR_MODE_HIDDEN));
+    insert_screencast_source_options(&mut options, last_path_component(&request_path));
 
     let handle: OwnedObjectPath = tokio::time::timeout(
         PORTAL_CALL_TIMEOUT,
@@ -1232,7 +1977,7 @@ async fn select_monitor_sources(connection: &Connection, session: &OwnedObjectPa
 async fn start_remote_desktop_session(
     connection: &Connection,
     session: &OwnedObjectPath,
-) -> Result<(u32, Vec<PortalStream>)> {
+) -> Result<(u32, Vec<PortalStream>, ParsedRestoreToken)> {
     let remote_proxy = remote_desktop_proxy(connection).await?;
     let (request_path, mut response_stream) = portal_request_stream(connection, "rd_start").await?;
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
@@ -1263,16 +2008,104 @@ async fn start_remote_desktop_session(
         .map(parse_streams)
         .transpose()?
         .unwrap_or_default();
-    Ok((devices, streams))
+    Ok((devices, streams, parse_restore_token(&results)))
+}
+
+struct InputProxy<'a> {
+    portal: Proxy<'a>,
+    ei: Option<EiInput>,
+    streams: Vec<PortalStream>,
+}
+impl<'a> std::ops::Deref for InputProxy<'a> {
+    type Target = Proxy<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.portal
+    }
+}
+async fn input_proxy(
+    connection: &Connection,
+    ei: Option<EiInput>,
+    streams: Vec<PortalStream>,
+) -> Result<InputProxy<'_>> {
+    Ok(InputProxy {
+        portal: remote_desktop_proxy(connection).await?,
+        ei,
+        streams,
+    })
+}
+
+async fn portal_eis_input(
+    connection: &Connection,
+    session: &OwnedObjectPath,
+    kind: DeviceKind,
+    try_gnome_pointer: bool,
+) -> Result<Option<EiInput>> {
+    // GNOME's legacy absolute-motion path scales stream coordinates, but the
+    // portal validates against logical stream sizes first (#330). EIS uses
+    // negotiated logical regions and reaches the whole fractional-scale output.
+    // Keep GNOME keyboard sessions on D-Bus: older EIS peers lack text devices.
+    let gnome_pointer = try_gnome_pointer
+        && matches!(kind, DeviceKind::Pointer)
+        && env_token_contains("XDG_CURRENT_DESKTOP", "gnome");
+    if !env_token_contains("XDG_CURRENT_DESKTOP", "cosmic") && !gnome_pointer {
+        return Ok(None);
+    }
+    let proxy = remote_desktop_proxy(connection).await?;
+    let options: HashMap<&str, Value<'_>> = HashMap::new();
+    let fd: zbus::zvariant::OwnedFd = match tokio::time::timeout(
+        PORTAL_CALL_TIMEOUT,
+        proxy.call("ConnectToEIS", &(session, options)),
+    )
+    .await
+    .context("RemoteDesktop ConnectToEIS timed out")?
+    {
+        Ok(fd) => fd,
+        Err(zbus::Error::MethodError(name, _, _))
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.UnknownMethod"
+                    | "org.freedesktop.DBus.Error.NotSupported"
+                    | "org.freedesktop.portal.Error.NotSupported"
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(zbus::Error::MethodError(_, _, _)) if gnome_pointer => {
+            // A definitive rejection leaves the approved session on D-Bus.
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(error).context("RemoteDesktop ConnectToEIS failed; no input was sent")
+        }
+    };
+    let fd: std::os::fd::OwnedFd = fd.into();
+    let input = EiInput::connect(std::os::unix::net::UnixStream::from(fd), kind).await?;
+    Ok(Some(input))
 }
 
 async fn notify_pointer_motion_absolute(
-    proxy: &Proxy<'_>,
+    proxy: &InputProxy<'_>,
     session: &OwnedObjectPath,
     stream_id: u32,
     x: f64,
     y: f64,
 ) -> Result<()> {
+    if let Some(ei) = proxy.ei.as_ref() {
+        let stream = proxy
+            .streams
+            .iter()
+            .find(|entry| entry.node_id == stream_id)
+            .context("EIS pointer stream disappeared")?;
+        let (ox, oy) = stream
+            .position
+            .context("EIS pointer stream has no global position")?;
+        return ei
+            .send(Input::Motion(
+                ox as f64 + x / stream.pixel_scale,
+                oy as f64 + y / stream.pixel_scale,
+            ))
+            .await;
+    }
     let options: HashMap<&str, Value<'_>> = HashMap::new();
     let _: () = tokio::time::timeout(
         INPUT_TIMEOUT,
@@ -1288,11 +2121,14 @@ async fn notify_pointer_motion_absolute(
 }
 
 async fn notify_pointer_button(
-    proxy: &Proxy<'_>,
+    proxy: &InputProxy<'_>,
     session: &OwnedObjectPath,
     button: i32,
     state: u32,
 ) -> Result<()> {
+    if let Some(ei) = proxy.ei.as_ref() {
+        return ei.send(Input::Button(button, state)).await;
+    }
     let options: HashMap<&str, Value<'_>> = HashMap::new();
     let _: () = tokio::time::timeout(
         INPUT_TIMEOUT,
@@ -1305,11 +2141,14 @@ async fn notify_pointer_button(
 }
 
 async fn notify_pointer_axis_discrete(
-    proxy: &Proxy<'_>,
+    proxy: &InputProxy<'_>,
     session: &OwnedObjectPath,
     axis: u32,
     steps: i32,
 ) -> Result<()> {
+    if let Some(ei) = proxy.ei.as_ref() {
+        return ei.send(Input::Scroll(axis, steps)).await;
+    }
     let options: HashMap<&str, Value<'_>> = HashMap::new();
     let _: () = tokio::time::timeout(
         INPUT_TIMEOUT,
@@ -1324,12 +2163,29 @@ async fn notify_pointer_axis_discrete(
     Ok(())
 }
 
+async fn notify_keyboard_key(
+    proxy: &InputProxy<'_>,
+    session: &OwnedObjectPath,
+    key: PortalKey,
+    state: u32,
+) -> Result<()> {
+    match key {
+        PortalKey::Keysym(keysym) => notify_keyboard_keysym(proxy, session, keysym, state).await,
+        PortalKey::Keycode(keycode) => {
+            notify_keyboard_keycode(proxy, session, keycode, state).await
+        }
+    }
+}
+
 async fn notify_keyboard_keysym(
-    proxy: &Proxy<'_>,
+    proxy: &InputProxy<'_>,
     session: &OwnedObjectPath,
     keysym: i32,
     state: u32,
 ) -> Result<()> {
+    if let Some(ei) = proxy.ei.as_ref() {
+        return ei.send(Input::Keysym(keysym, state)).await;
+    }
     let options: HashMap<&str, Value<'_>> = HashMap::new();
     let _: () = tokio::time::timeout(
         INPUT_TIMEOUT,
@@ -1342,11 +2198,14 @@ async fn notify_keyboard_keysym(
 }
 
 async fn notify_keyboard_keycode(
-    proxy: &Proxy<'_>,
+    proxy: &InputProxy<'_>,
     session: &OwnedObjectPath,
     keycode: i32,
     state: u32,
 ) -> Result<()> {
+    if let Some(ei) = proxy.ei.as_ref() {
+        return ei.send(Input::Keycode(keycode, state)).await;
+    }
     let options: HashMap<&str, Value<'_>> = HashMap::new();
     let _: () = tokio::time::timeout(
         INPUT_TIMEOUT,
@@ -1462,6 +2321,69 @@ async fn await_portal_response(
         .context("failed to decode portal response")
 }
 
+const MUTTER_DISPLAY_CONFIG: &str = "org.gnome.Mutter.DisplayConfig";
+const MUTTER_DISPLAY_CONFIG_PATH: &str = "/org/gnome/Mutter/DisplayConfig";
+/// `layout-mode` in DisplayConfig.GetCurrentState: 1 logical, 2 physical.
+const MUTTER_LAYOUT_MODE_LOGICAL: u32 = 1;
+
+/// Whether mutter's stage views are scaled, i.e. its layout mode is logical.
+/// meta_screen_cast_monitor_stream_transform_position() then maps a stream
+/// point to `monitor.x + stream_x / scale`. Any failure reads as unscaled,
+/// which keeps the previous behavior.
+async fn mutter_stage_views_scaled(connection: &Connection) -> bool {
+    let reply = tokio::time::timeout(
+        PORTAL_CALL_TIMEOUT,
+        connection.call_method(
+            Some(MUTTER_DISPLAY_CONFIG),
+            MUTTER_DISPLAY_CONFIG_PATH,
+            Some(MUTTER_DISPLAY_CONFIG),
+            "GetCurrentState",
+            &(),
+        ),
+    )
+    .await;
+    let Ok(Ok(message)) = reply else {
+        return false;
+    };
+    current_state_properties(&message).is_some_and(|properties| layout_mode_is_logical(&properties))
+}
+
+/// The trailing `a{sv}` of GetCurrentState's `(ua(...)a(...)a{sv})` reply.
+fn current_state_properties(message: &zbus::Message) -> Option<HashMap<String, OwnedValue>> {
+    let body = message.body();
+    let state: zbus::zvariant::Structure = body.deserialize().ok()?;
+    let properties = state.fields().get(3)?.try_clone().ok()?;
+    OwnedValue::try_from(properties).ok()?.try_into().ok()
+}
+
+fn layout_mode_is_logical(properties: &HashMap<String, OwnedValue>) -> bool {
+    properties
+        .get("layout-mode")
+        .and_then(|value| value.try_clone().ok())
+        .and_then(|value| u32::try_from(value).ok())
+        == Some(MUTTER_LAYOUT_MODE_LOGICAL)
+}
+
+/// Give each stream its monitor's scale, matched by identical logical rect.
+/// A stream with no matching monitor, or an unusable scale, keeps 1.0.
+fn assign_stream_pixel_scales(streams: &mut [PortalStream], layout: Option<&[LogicalMonitor]>) {
+    let Some(layout) = layout else {
+        return;
+    };
+    for stream in streams {
+        let (Some((x, y)), Some((width, height))) = (stream.position, stream.size) else {
+            continue;
+        };
+        if let Some(monitor) = layout.iter().find(|monitor| {
+            (monitor.x, monitor.y, monitor.width, monitor.height) == (x, y, width, height)
+        }) {
+            if monitor.scale.is_finite() && monitor.scale > 0.0 {
+                stream.pixel_scale = monitor.scale;
+            }
+        }
+    }
+}
+
 fn parse_streams(value: &OwnedValue) -> Result<Vec<PortalStream>> {
     let streams: Vec<(u32, HashMap<String, OwnedValue>)> = value
         .try_clone()
@@ -1474,6 +2396,7 @@ fn parse_streams(value: &OwnedValue) -> Result<Vec<PortalStream>> {
             node_id,
             position: get_pair_i32(&properties, "position"),
             size: get_pair_i32(&properties, "size"),
+            pixel_scale: 1.0,
         })
         .collect())
 }
@@ -1521,8 +2444,14 @@ fn request_token(prefix: &str) -> String {
 }
 
 #[cfg(test)]
+mod eis_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use xkeysym::key;
 
     #[test]
@@ -1574,30 +2503,30 @@ mod tests {
     }
 
     #[test]
-    fn portal_scroll_standard_polarity_matches_ydotool_rel_wheel_signs() {
+    fn portal_scroll_standard_polarity_matches_mutter_and_kde_wayland_axes() {
         assert_eq!(
             portal_scroll_axis_steps(ScrollDirection::Up, 1, PortalScrollPolarity::Standard),
-            (AXIS_VERTICAL, 1)
+            (AXIS_VERTICAL, -1)
         );
         assert_eq!(
             portal_scroll_axis_steps(ScrollDirection::Down, 3, PortalScrollPolarity::Standard),
-            (AXIS_VERTICAL, -3)
+            (AXIS_VERTICAL, 3)
         );
         assert_eq!(
             portal_scroll_axis_steps(ScrollDirection::Left, 2, PortalScrollPolarity::Standard),
-            (AXIS_HORIZONTAL, 2)
+            (AXIS_HORIZONTAL, -2)
         );
         assert_eq!(
             portal_scroll_axis_steps(ScrollDirection::Right, 2, PortalScrollPolarity::Standard),
-            (AXIS_HORIZONTAL, -2)
+            (AXIS_HORIZONTAL, 2)
         );
     }
 
     #[test]
-    fn portal_scroll_kde_inverts_vertical_only() {
+    fn portal_scroll_explicit_override_inverts_vertical_only() {
         assert_eq!(
             portal_scroll_axis_steps(ScrollDirection::Up, 1, PortalScrollPolarity::InvertVertical),
-            (AXIS_VERTICAL, -1)
+            (AXIS_VERTICAL, 1)
         );
         assert_eq!(
             portal_scroll_axis_steps(
@@ -1605,16 +2534,16 @@ mod tests {
                 3,
                 PortalScrollPolarity::InvertVertical
             ),
-            (AXIS_VERTICAL, 3)
+            (AXIS_VERTICAL, -3)
         );
-        // Horizontal must stay standard so a KDE flip does not invent L/R bugs.
+        // The explicit vertical override must not change horizontal direction.
         assert_eq!(
             portal_scroll_axis_steps(
                 ScrollDirection::Left,
                 2,
                 PortalScrollPolarity::InvertVertical
             ),
-            (AXIS_HORIZONTAL, 2)
+            (AXIS_HORIZONTAL, -2)
         );
         assert_eq!(
             portal_scroll_axis_steps(
@@ -1622,7 +2551,7 @@ mod tests {
                 2,
                 PortalScrollPolarity::InvertVertical
             ),
-            (AXIS_HORIZONTAL, -2)
+            (AXIS_HORIZONTAL, 2)
         );
     }
 
@@ -1630,7 +2559,7 @@ mod tests {
     fn portal_scroll_clamps_zero_or_negative_steps_to_one() {
         assert_eq!(
             portal_scroll_axis_steps(ScrollDirection::Down, 0, PortalScrollPolarity::Standard),
-            (AXIS_VERTICAL, -1)
+            (AXIS_VERTICAL, 1)
         );
         assert_eq!(
             portal_scroll_axis_steps(
@@ -1638,7 +2567,7 @@ mod tests {
                 -5,
                 PortalScrollPolarity::InvertVertical
             ),
-            (AXIS_VERTICAL, 1)
+            (AXIS_VERTICAL, -1)
         );
     }
 
@@ -1802,6 +2731,7 @@ mod tests {
             node_id: 1,
             position: Some((0, 0)),
             size: Some((1920, 1200)),
+            pixel_scale: 1.0,
         }];
         let layout = [LogicalMonitor {
             x: 0,
@@ -1818,17 +2748,79 @@ mod tests {
     }
 
     #[test]
+    fn drag_motion_crosses_monitor_gaps_without_leaving_shared_streams() {
+        let streams = [
+            PortalStream {
+                node_id: 1,
+                position: Some((0, 0)),
+                size: Some((1920, 1080)),
+                pixel_scale: 1.0,
+            },
+            PortalStream {
+                node_id: 2,
+                position: Some((1920, 0)),
+                size: Some((2560, 1440)),
+                pixel_scale: 1.0,
+            },
+        ];
+        let points: Vec<_> = crate::pointer_path::drag_points((100, 1000), (3000, 1400))
+            .map(|point| drag_point_on_shared_stream(&streams, point).unwrap())
+            .collect();
+        assert_eq!(points.last(), Some(&(2, 1080.0, 1400.0)));
+        assert!(points.iter().any(|(id, _, y)| *id == 1 && *y == 1079.0));
+        for (id, x, y) in points {
+            let stream = streams.iter().find(|stream| stream.node_id == id).unwrap();
+            let (width, height) = stream.size.unwrap();
+            assert!(x >= 0.0 && x < f64::from(width));
+            assert!(y >= 0.0 && y < f64::from(height));
+        }
+    }
+
+    #[test]
+    fn kwin_layout_maps_nested_scale_two_capture() {
+        // Recorded in the alpine-kde webtop at SELKIES_SCALING_DPI=192: kscreen-doctor
+        // reports 2128x1152 at scale 1, while KWin and the portal stream are 1064x576.
+        let streams = [PortalStream {
+            node_id: 46,
+            position: Some((0, 0)),
+            size: Some((1064, 576)),
+            pixel_scale: 1.0,
+        }];
+        let layout = crate::windowing::backends::kwin::kwin_output_layout(
+            r#"{"desktopGeometry":{"x":0,"y":0,"width":1064,"height":576},"outputs":[{"name":"WL-0","geometry":{"x":0,"y":0,"width":1064,"height":576},"devicePixelRatio":2}],"windows":[]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            map_capture_point_to_stream_layout(&streams, &layout, 386, 1092, 2128, 1152),
+            Some((193, 546))
+        );
+
+        // The kscreen view of the same session cannot be mapped: this is why KWin is preferred.
+        let kscreen = parse_kscreen_monitor_layout(
+            br#"{"outputs":[{"name":"WL-0","pos":{"x":0,"y":0},"size":{"height":1152,"width":2128},"scale":1,"connected":true,"enabled":true,"replicationSource":0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            map_capture_point_to_stream_layout(&streams, &kscreen, 386, 1092, 2128, 1152),
+            None
+        );
+    }
+
+    #[test]
     fn capture_points_preserve_negative_stream_layout_origins() {
         let streams = [
             PortalStream {
                 node_id: 1,
                 position: Some((-1920, 0)),
                 size: Some((1920, 1080)),
+                pixel_scale: 1.0,
             },
             PortalStream {
                 node_id: 2,
                 position: Some((0, 0)),
                 size: Some((1920, 1080)),
+                pixel_scale: 1.0,
             },
         ];
         let layout = [
@@ -1864,6 +2856,7 @@ mod tests {
             node_id: 1,
             position: None,
             size: None,
+            pixel_scale: 1.0,
         }];
         let layout = [LogicalMonitor {
             x: 0,
@@ -1885,6 +2878,7 @@ mod tests {
             node_id: 1,
             position: Some((0, 0)),
             size: Some((1920, 1080)),
+            pixel_scale: 1.0,
         }];
         let layout = [
             LogicalMonitor {
@@ -1915,6 +2909,7 @@ mod tests {
             node_id: 1,
             position: Some((0, 0)),
             size: Some((1920, 1080)),
+            pixel_scale: 1.0,
         }];
         let layout = [
             LogicalMonitor {
@@ -1946,11 +2941,13 @@ mod tests {
                 node_id: 1,
                 position: Some((0, 0)),
                 size: Some((1920, 1080)),
+                pixel_scale: 1.0,
             },
             PortalStream {
                 node_id: 2,
                 position: Some((1920, 0)),
                 size: Some((1920, 1080)),
+                pixel_scale: 1.0,
             },
         ];
         let layout = [
@@ -1983,11 +2980,13 @@ mod tests {
                 node_id: 1,
                 position: Some((0, 0)),
                 size: Some((1920, 1080)),
+                pixel_scale: 1.0,
             },
             PortalStream {
                 node_id: 2,
                 position: Some((1920, 0)),
                 size: Some((1920, 1080)),
+                pixel_scale: 1.0,
             },
         ];
         let layout = [
@@ -2015,5 +3014,448 @@ mod tests {
             map_capture_point_to_stream_layout(&streams, &layout, 5000, 1000, 7680, 2160),
             None
         );
+    }
+
+    #[test]
+    fn scaled_gnome_stream_gets_physical_coordinates() {
+        // Issue #169: 1920x1200 at 125 % is a 1536x960 logical monitor. mutter
+        // maps stream_x to monitor.x + stream_x / 1.25, so a logical point
+        // must be sent multiplied by 1.25 to land where it was aimed.
+        let mut streams = [PortalStream {
+            node_id: 7,
+            position: Some((0, 0)),
+            size: Some((1536, 960)),
+            pixel_scale: 1.0,
+        }];
+        let layout = [LogicalMonitor {
+            x: 0,
+            y: 0,
+            width: 1536,
+            height: 960,
+            scale: 1.25,
+        }];
+        assign_stream_pixel_scales(&mut streams, Some(&layout));
+        assert_eq!(streams[0].pixel_scale, 1.25);
+
+        // Calculator "7" at logical (632, 626).
+        let (node, x, y) = streams[0].relative_point(632, 626);
+        assert_eq!(node, 7);
+        assert_eq!(
+            (x / 1.25, y / 1.25),
+            (632.0, 626.0),
+            "mutter's divide must undo the scale"
+        );
+        assert_eq!((x, y), (790.0, 782.5));
+    }
+
+    #[test]
+    fn unmatched_monitor_or_bad_scale_keeps_unit_stream_scale() {
+        let mut streams = [
+            PortalStream {
+                node_id: 1,
+                position: Some((0, 0)),
+                size: Some((1536, 960)),
+                pixel_scale: 1.0,
+            },
+            PortalStream {
+                node_id: 2,
+                position: Some((1536, 0)),
+                size: Some((1920, 1080)),
+                pixel_scale: 1.0,
+            },
+        ];
+        let layout = [
+            LogicalMonitor {
+                x: 0,
+                y: 0,
+                width: 1536,
+                height: 960,
+                scale: f64::NAN,
+            },
+            LogicalMonitor {
+                x: 5000,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale: 2.0,
+            },
+        ];
+        assign_stream_pixel_scales(&mut streams, Some(&layout));
+        assert_eq!(streams[0].pixel_scale, 1.0, "non-finite scale is ignored");
+        assert_eq!(streams[1].pixel_scale, 1.0, "no monitor with this rect");
+
+        assign_stream_pixel_scales(&mut streams, None);
+        assert_eq!(streams[0].relative_point(10, 20), (1, 10.0, 20.0));
+    }
+
+    #[test]
+    fn only_mutter_logical_layout_mode_counts_as_scaled_stage_views() {
+        let mode =
+            |value: u32| HashMap::from([("layout-mode".to_string(), OwnedValue::from(value))]);
+        assert!(layout_mode_is_logical(&mode(1)));
+        assert!(!layout_mode_is_logical(&mode(2)));
+        assert!(!layout_mode_is_logical(&HashMap::new()));
+    }
+
+    #[test]
+    fn device_select_persistence_is_opt_in_and_drops_unusable_tokens() {
+        assert_eq!(
+            device_select_persistence(false, Some("abcDEF-123")),
+            DeviceSelectPersistence {
+                persist_mode: None,
+                restore_token: None,
+            }
+        );
+        assert_eq!(
+            device_select_persistence(true, None),
+            DeviceSelectPersistence {
+                persist_mode: Some(PERSIST_MODE_UNTIL_REVOKED),
+                restore_token: None,
+            }
+        );
+        assert_eq!(
+            device_select_persistence(true, Some("abcDEF-123_+/=.")),
+            DeviceSelectPersistence {
+                persist_mode: Some(PERSIST_MODE_UNTIL_REVOKED),
+                restore_token: Some("abcDEF-123_+/=.".to_string()),
+            }
+        );
+        assert_eq!(
+            device_select_persistence(true, Some("has space")).restore_token,
+            None
+        );
+        assert!(acceptable_restore_token("tökën"));
+        assert!(acceptable_restore_token(&"a".repeat(RESTORE_TOKEN_MAX_LEN)));
+        assert!(!acceptable_restore_token(""));
+        assert!(!acceptable_restore_token("line\nbreak"));
+        assert!(!acceptable_restore_token("tab\there"));
+        assert!(!acceptable_restore_token(
+            &"a".repeat(RESTORE_TOKEN_MAX_LEN + 1)
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_a_running_bus_can_report_the_remote_desktop_portal_missing() {
+        struct ScreenCastOnly;
+        #[zbus::interface(name = "org.freedesktop.portal.ScreenCast")]
+        impl ScreenCastOnly {}
+        struct RemoteDesktop;
+        #[zbus::interface(name = "org.freedesktop.portal.RemoteDesktop")]
+        impl RemoteDesktop {}
+
+        let dir = TempState::new();
+        let socket = dir.path.join("bus");
+        let address = format!("unix:path={}", socket.display());
+        let probe = || remote_desktop_portal_missing_at(address.parse().unwrap());
+        // No service directories, so the bus cannot activate an installed portal.
+        let config = dir.path.join("bus.conf");
+        std::fs::write(
+            &config,
+            format!(
+                "<busconfig><type>session</type><listen>{address}</listen>\
+                 <policy context=\"default\"><allow send_destination=\"*\"/>\
+                 <allow receive_sender=\"*\"/><allow own=\"*\"/></policy></busconfig>"
+            ),
+        )
+        .unwrap();
+
+        assert!(!probe().await, "a bus that has not started yet");
+
+        struct Bus(std::process::Child);
+        impl Drop for Bus {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut bus = Bus(std::process::Command::new("dbus-daemon")
+            .arg(format!("--config-file={}", config.display()))
+            .args(["--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start private dbus-daemon"));
+        let mut printed = String::new();
+        io::BufRead::read_line(
+            &mut io::BufReader::new(bus.0.stdout.take().unwrap()),
+            &mut printed,
+        )
+        .unwrap();
+        assert!(probe().await, "no portal service on a running bus");
+
+        let portal = zbus::connection::Builder::address(address.as_str())
+            .unwrap()
+            .name(PORTAL_DESKTOP_SERVICE)
+            .unwrap()
+            .serve_at(PORTAL_DESKTOP_PATH, ScreenCastOnly)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        assert!(probe().await, "a portal without RemoteDesktop");
+
+        portal
+            .object_server()
+            .at(PORTAL_DESKTOP_PATH, RemoteDesktop)
+            .await
+            .unwrap();
+        assert!(!probe().await, "a portal with RemoteDesktop");
+
+        drop(bus);
+        assert!(socket.exists());
+        assert!(!probe().await, "a bus socket that refuses connections");
+
+        assert!(!lacks_interface("not xml", PORTAL_REMOTE_DESKTOP_INTERFACE));
+    }
+
+    #[test]
+    fn remote_desktop_screencast_options_omit_persistence() {
+        let mut options = HashMap::new();
+        insert_screencast_source_options(&mut options, "handle");
+        assert!(options.contains_key("types"));
+        assert!(options.contains_key("multiple"));
+        assert!(options.contains_key("cursor_mode"));
+        assert!(!options.contains_key("persist_mode"));
+        assert!(!options.contains_key("restore_token"));
+    }
+
+    #[test]
+    fn an_unusable_grant_drops_the_restore_token() {
+        let kept = ParsedRestoreToken::Usable("good-token".to_string());
+        match restore_token_to_keep(true, kept) {
+            ParsedRestoreToken::Usable(token) => assert_eq!(token, "good-token"),
+            _ => panic!("a usable grant should keep its restore token"),
+        }
+        assert!(matches!(
+            restore_token_to_keep(false, ParsedRestoreToken::Usable("good-token".to_string())),
+            ParsedRestoreToken::Absent
+        ));
+    }
+
+    #[test]
+    fn start_results_keep_only_a_usable_restore_token() {
+        let mut results = HashMap::from([(
+            "restore_token".to_string(),
+            owned_portal_string("good-token"),
+        )]);
+        match parse_restore_token(&results) {
+            ParsedRestoreToken::Usable(token) => assert_eq!(token, "good-token"),
+            _ => panic!("expected a usable restore token"),
+        }
+
+        results.insert(
+            "restore_token".to_string(),
+            owned_portal_string("bad token"),
+        );
+        assert!(matches!(
+            parse_restore_token(&results),
+            ParsedRestoreToken::Rejected
+        ));
+
+        results.insert("restore_token".to_string(), OwnedValue::from(1u32));
+        assert!(matches!(
+            parse_restore_token(&results),
+            ParsedRestoreToken::Rejected
+        ));
+
+        results.remove("restore_token");
+        assert!(matches!(
+            parse_restore_token(&results),
+            ParsedRestoreToken::Absent
+        ));
+    }
+
+    #[test]
+    fn restore_token_state_dir_uses_an_absolute_xdg_state_home_only() {
+        assert_eq!(
+            remote_desktop_state_dir(Some("/var/state"), Some("/home/user")).unwrap(),
+            PathBuf::from("/var/state/computer-use-linux")
+        );
+        assert_eq!(
+            remote_desktop_state_dir(Some(" /var/state "), Some("/home/user")).unwrap(),
+            PathBuf::from("/var/state/computer-use-linux")
+        );
+        assert_eq!(
+            remote_desktop_state_dir(Some("relative"), Some("/home/user")).unwrap(),
+            PathBuf::from("/home/user/.local/state/computer-use-linux")
+        );
+        assert_eq!(
+            remote_desktop_state_dir(Some(""), Some("/home/user")).unwrap(),
+            PathBuf::from("/home/user/.local/state/computer-use-linux")
+        );
+        assert!(remote_desktop_state_dir(Some("  "), None).is_none());
+        assert!(remote_desktop_state_dir(None, Some("relative")).is_none());
+        assert!(remote_desktop_state_dir(None, None).is_none());
+    }
+
+    #[test]
+    fn restore_tokens_are_private_single_use_and_per_device() {
+        let dir = TempState::new();
+        let pointer = RestorePermit::acquire_in(&dir.path, PortalDeviceKind::Pointer).unwrap();
+        let keyboard = RestorePermit::acquire_in(&dir.path, PortalDeviceKind::Keyboard).unwrap();
+        assert_eq!(pointer.token(), None);
+        assert_eq!(keyboard.token(), None);
+        let dir_mode = std::fs::metadata(&dir.path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        pointer
+            .commit(ParsedRestoreToken::Usable("pointer-token".to_string()))
+            .unwrap();
+        keyboard
+            .commit(ParsedRestoreToken::Usable("keyboard-token".to_string()))
+            .unwrap();
+
+        let pointer_path = dir.path.join("remote-desktop-pointer.token");
+        let keyboard_path = dir.path.join("remote-desktop-keyboard.token");
+        assert_eq!(
+            std::fs::metadata(&pointer_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read_to_string(&pointer_path).unwrap(),
+            "pointer-token"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&keyboard_path).unwrap(),
+            "keyboard-token"
+        );
+
+        let pointer = RestorePermit::acquire_in(&dir.path, PortalDeviceKind::Pointer).unwrap();
+        assert_eq!(pointer.token(), Some("pointer-token"));
+        pointer.commit(ParsedRestoreToken::Absent).unwrap();
+        assert!(!pointer_path.exists());
+
+        let keyboard = RestorePermit::acquire_in(&dir.path, PortalDeviceKind::Keyboard).unwrap();
+        assert_eq!(keyboard.token(), Some("keyboard-token"));
+        keyboard.commit(ParsedRestoreToken::Rejected).unwrap();
+        assert!(!keyboard_path.exists());
+    }
+
+    #[test]
+    fn restore_token_lock_wait_is_bounded() {
+        let dir = TempState::new();
+        let _held = RestorePermit::acquire_in(&dir.path, PortalDeviceKind::Pointer).unwrap();
+        let started = std::time::Instant::now();
+        let error = match RestorePermit::acquire_in_for(
+            &dir.path,
+            PortalDeviceKind::Pointer,
+            std::time::Duration::from_millis(80),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("second permit acquired a held lock"),
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(80),
+            "gave up too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "lock wait was not bounded: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_second_reader_waits_for_the_replacement_token() {
+        let dir = TempState::new();
+        RestorePermit::acquire_in(&dir.path, PortalDeviceKind::Pointer)
+            .unwrap()
+            .commit(ParsedRestoreToken::Usable("first-token".to_string()))
+            .unwrap();
+        let held = RestorePermit::acquire_in(&dir.path, PortalDeviceKind::Pointer).unwrap();
+        assert_eq!(held.token(), Some("first-token"));
+
+        let path = dir.path.clone();
+        let reader = std::thread::spawn(move || {
+            RestorePermit::acquire_in(&path, PortalDeviceKind::Pointer).unwrap()
+        });
+        held.commit(ParsedRestoreToken::Usable("second-token".to_string()))
+            .unwrap();
+        let next = reader.join().expect("second reader");
+        assert_eq!(next.token(), Some("second-token"));
+    }
+
+    #[test]
+    fn loose_invalid_or_symlinked_restore_tokens_are_not_used() {
+        let dir = TempState::new();
+        RestorePermit::acquire_in(&dir.path, PortalDeviceKind::Pointer)
+            .unwrap()
+            .commit(ParsedRestoreToken::Usable("pointer-token".to_string()))
+            .unwrap();
+        let token_path = dir.path.join("remote-desktop-pointer.token");
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let permit = RestorePermit::acquire_in(&dir.path, PortalDeviceKind::Pointer).unwrap();
+        assert_eq!(permit.token(), None);
+        assert!(!token_path.exists());
+        permit
+            .commit(ParsedRestoreToken::Usable("pointer-token".to_string()))
+            .unwrap();
+
+        std::fs::write(&token_path, "bad token\n").unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let permit = RestorePermit::acquire_in(&dir.path, PortalDeviceKind::Pointer).unwrap();
+        assert_eq!(permit.token(), None);
+        assert!(!token_path.exists());
+        drop(permit);
+
+        let outside = dir.path.join("outside-secret");
+        std::fs::write(&outside, "super-secret-token").unwrap();
+        std::os::unix::fs::symlink(&outside, &token_path).unwrap();
+        let permit = RestorePermit::acquire_in(&dir.path, PortalDeviceKind::Pointer).unwrap();
+        assert_eq!(permit.token(), None);
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "super-secret-token"
+        );
+        assert!(!token_path.exists());
+    }
+
+    #[test]
+    fn a_symlinked_state_directory_is_refused() {
+        let parent = TempState::new();
+        let real = parent.path.join("real");
+        let linked = parent.path.join("linked");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let Err(error) = RestorePermit::acquire_in(&linked, PortalDeviceKind::Pointer) else {
+            panic!("symlinked state directory was accepted");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(std::fs::read_dir(&real).unwrap().next().is_none());
+    }
+
+    fn owned_portal_string(value: &str) -> OwnedValue {
+        OwnedValue::try_from(zbus::zvariant::Value::from(value)).expect("string portal value")
+    }
+
+    struct TempState {
+        path: PathBuf,
+    }
+
+    impl TempState {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "cul-rd-persist-{}-{}-{nonce}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&path).expect("create temp state dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempState {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }

@@ -21,9 +21,11 @@ OS_RELEASE_FILE="${COMPUTER_USE_LINUX_OS_RELEASE_FILE:-/etc/os-release}"
 UINPUT_DEVICE="${COMPUTER_USE_LINUX_UINPUT_DEVICE:-/dev/uinput}"
 BIN_NAME="computer-use-linux"
 COSMIC_HELPER_NAME="computer-use-linux-cosmic"
+INDICATOR_NAME="computer-use-linux-indicator"
 INSTALL_DIR="${HOME}/.local/bin"
 INSTALL_PATH="${INSTALL_DIR}/${BIN_NAME}"
 COSMIC_HELPER_INSTALL_PATH="${INSTALL_DIR}/${COSMIC_HELPER_NAME}"
+INDICATOR_INSTALL_PATH="${INSTALL_DIR}/${INDICATOR_NAME}"
 EXT_UUID="computer-use-linux@avifenesh.dev"
 EXT_SRC_DIR="${SCRIPT_DIR}/gnome-shell-extension/${EXT_UUID}"
 
@@ -78,7 +80,7 @@ Steps (run in order, each idempotent):
   1. Detect distro + display server
   2. Install system packages (apt/dnf/pacman)
   3. Install rustup toolchain
-  4. cargo build --release  →  ~/.local/bin/${BIN_NAME} and ${COSMIC_HELPER_NAME}
+  4. cargo build --release  →  ~/.local/bin/${BIN_NAME}, ${COSMIC_HELPER_NAME} and ${INDICATOR_NAME}
   5. Enable AT-SPI toolkit accessibility (GNOME)
   6. Install + enable ydotoold systemd --user service when available
   7. Pack/install/enable GNOME Shell extension (Wayland + GNOME)
@@ -87,7 +89,7 @@ Steps (run in order, each idempotent):
 Flags:
   --skip-system-deps      skip apt/dnf/pacman package install
   --skip-rust             skip rustup install
-  --skip-build            skip cargo build (assumes target/release/${BIN_NAME} and ${COSMIC_HELPER_NAME} exist)
+  --skip-build            skip cargo build (assumes target/release/${BIN_NAME}, ${COSMIC_HELPER_NAME} and ${INDICATOR_NAME} exist)
   --skip-atspi            skip toolkit-accessibility gsetting
   --skip-ydotool          skip ydotoold user-service setup
   --skip-gnome-extension  skip GNOME Shell extension install
@@ -264,6 +266,7 @@ detect_distro() {
         *KDE*|*Plasma*)  log_warn "compositor: KDE (${desktop}) — untested, AT-SPI step will be skipped" ;;
         *sway*)          log_warn "compositor: sway — untested" ;;
         *Hyprland*)      log_warn "compositor: hyprland — untested" ;;
+        *niri*|*Niri*)   log_warn "compositor: niri — window targeting via niri IPC, rest untested" ;;
         *)               log_warn "compositor: ${desktop} — untested" ;;
     esac
 }
@@ -374,9 +377,10 @@ build_and_install() {
     log_section "Step 4/9 — build & install binary"
     local built="${SCRIPT_DIR}/target/release/${BIN_NAME}"
     local cosmic_helper_built="${SCRIPT_DIR}/target/release/${COSMIC_HELPER_NAME}"
+    local indicator_built="${SCRIPT_DIR}/target/release/${INDICATOR_NAME}"
 
     if [[ ${SKIP_BUILD} -eq 1 ]]; then
-        log_skip "--skip-build (expecting prebuilt binaries at ${built} and ${cosmic_helper_built})"
+        log_skip "--skip-build (expecting prebuilt binaries at ${built}, ${cosmic_helper_built} and ${indicator_built})"
     else
         ( cd "${SCRIPT_DIR}" && cargo build --release ) || { log_fail "cargo build failed"; return 1; }
         log_ok "cargo build --release succeeded"
@@ -384,6 +388,7 @@ build_and_install() {
 
     [[ -x "${built}" ]] || { log_fail "binary not found at ${built}"; return 1; }
     [[ -x "${cosmic_helper_built}" ]] || { log_fail "COSMIC helper not found at ${cosmic_helper_built}"; return 1; }
+    [[ -x "${indicator_built}" ]] || { log_fail "indicator overlay not found at ${indicator_built}"; return 1; }
 
     mkdir -p "${INSTALL_DIR}"
     if [[ -f "${INSTALL_PATH}" ]] && cmp -s "${built}" "${INSTALL_PATH}"; then
@@ -397,6 +402,12 @@ build_and_install() {
     else
         install -m 0755 "${cosmic_helper_built}" "${COSMIC_HELPER_INSTALL_PATH}"
         log_ok "installed ${COSMIC_HELPER_INSTALL_PATH}"
+    fi
+    if [[ -f "${INDICATOR_INSTALL_PATH}" ]] && cmp -s "${indicator_built}" "${INDICATOR_INSTALL_PATH}"; then
+        log_ok "indicator overlay already up to date at ${INDICATOR_INSTALL_PATH}"
+    else
+        install -m 0755 "${indicator_built}" "${INDICATOR_INSTALL_PATH}"
+        log_ok "installed ${INDICATOR_INSTALL_PATH}"
     fi
 
     case ":${PATH}:" in
@@ -452,8 +463,49 @@ show_manual_ydotoold_guidance() {
         return 0
     fi
     log_info "configure your per-user supervisor to run:"
-    log_info "  ${ydotoold_path} --socket-path=${runtime_dir}/.ydotool_socket --socket-own=${UID}:${user_gid}"
+    log_info "  ${ydotoold_path} --socket-path=${runtime_dir}/.ydotool_socket --socket-own=${UID}:${user_gid} --socket-perm=0600"
     log_info "do not run ydotoold as root or expose its socket to other users"
+}
+
+stop_unsafe_ydotoold() {
+    if systemctl --user disable --now ydotoold.service; then
+        log_info "stopped and disabled ydotoold.service"
+    else
+        log_warn "could not stop and disable ydotoold.service; run: systemctl --user disable --now ydotoold.service"
+    fi
+}
+
+validate_ydotoold_socket_security() {
+    local sock="$1" owner="$2" mode="$3"
+    if [[ "${owner}" == "${UID}" && "${mode}" == "600" ]]; then
+        log_ok "ydotoold socket ready (${sock}, mode ${mode})"
+        return 0
+    fi
+
+    log_fail "refusing unsafe ydotoold socket ${sock}: owner=${owner} mode=${mode} (expected ${UID}/600)"
+    stop_unsafe_ydotoold
+    return 1
+}
+
+verify_ydotoold_socket() {
+    local sock="$1"
+    if [[ -L "${sock}" ]]; then
+        log_fail "refusing symlink at ydotoold socket path ${sock}"
+        stop_unsafe_ydotoold
+        return 1
+    fi
+
+    if [[ -S "${sock}" ]]; then
+        local owner mode
+        if ! owner="$(stat -c '%u' -- "${sock}")" || ! mode="$(stat -c '%a' -- "${sock}")"; then
+            log_fail "could not inspect ydotoold socket security at ${sock}"
+            stop_unsafe_ydotoold
+            return 1
+        fi
+        validate_ydotoold_socket_security "${sock}" "${owner}" "${mode}"
+    else
+        log_warn "socket ${sock} did not appear within ~3s — check the unit"
+    fi
 }
 
 setup_ydotoold() {
@@ -496,7 +548,8 @@ Documentation=man:ydotool(1) man:ydotoold(8)
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/ydotoold --socket-path=%t/.ydotool_socket --socket-own=%U:%U
+UMask=0077
+ExecStart=/usr/bin/ydotoold --socket-path=%t/.ydotool_socket --socket-own=%U:%U --socket-perm=0600
 Restart=on-failure
 
 [Install]
@@ -516,18 +569,7 @@ EOF
     local tries=0
     while [[ ! -S "${sock}" && ${tries} -lt 10 ]]; do sleep 0.3; ((tries++)); done
 
-    if [[ -S "${sock}" ]]; then
-        local owner mode
-        owner="$(stat -c '%u' "${sock}")"
-        mode="$(stat -c '%a' "${sock}")"
-        if [[ "${owner}" == "${UID}" && "${mode}" == "600" ]]; then
-            log_ok "ydotoold socket ready (${sock}, mode ${mode})"
-        else
-            log_warn "socket exists but owner=${owner} mode=${mode} (expected ${UID}/600)"
-        fi
-    else
-        log_warn "socket ${sock} did not appear within ~3s — check the unit"
-    fi
+    verify_ydotoold_socket "${sock}"
 }
 
 # -----------------------------------------------------------------------------
@@ -546,8 +588,8 @@ install_gnome_extension() {
     if [[ -z "${session_type}" ]] && command -v loginctl >/dev/null 2>&1 && [[ -n "${XDG_SESSION_ID:-}" ]]; then
         session_type="$(loginctl show-session "${XDG_SESSION_ID}" -p Type --value 2>/dev/null || true)"
     fi
-    if [[ "${session_type}" != "wayland" ]]; then
-        log_skip "not a Wayland session (extension only needed under GNOME Wayland)"
+    if [[ "${session_type}" != "wayland" && "${session_type}" != "x11" ]]; then
+        log_skip "not a GNOME desktop session"
         return 0
     fi
     if ! command -v gnome-extensions >/dev/null 2>&1; then
@@ -559,10 +601,17 @@ install_gnome_extension() {
         return 0
     fi
 
-    # Already installed & enabled? Nothing to do.
+    # Enabled extensions still need refreshed assets after an upgrade. GNOME
+    # keeps the loaded module until the session restarts.
+    local extension_dir="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/${EXT_UUID}"
+    local was_enabled=0
     if gnome-extensions list --enabled 2>/dev/null | grep -qx "${EXT_UUID}"; then
-        log_ok "extension ${EXT_UUID} already enabled"
-        return 0
+        was_enabled=1
+        if cmp -s "${EXT_SRC_DIR}/extension.js" "${extension_dir}/extension.js" &&
+           cmp -s "${EXT_SRC_DIR}/metadata.json" "${extension_dir}/metadata.json"; then
+            log_ok "extension ${EXT_UUID} already enabled and up to date"
+            return 0
+        fi
     fi
 
     local pack_dir
@@ -577,6 +626,12 @@ install_gnome_extension() {
     gnome-extensions install --force "${zipfile}" || { log_fail "gnome-extensions install failed"; rm -rf "${pack_dir}"; return 1; }
     log_ok "extension installed (${zipfile##*/})"
     rm -rf "${pack_dir}"
+
+    if [[ ${was_enabled} -eq 1 ]]; then
+        log_ok "enabled extension assets updated"
+        log_info "log out and back in to load the updated window control and activity indicator"
+        return 0
+    fi
 
     if gnome-extensions enable "${EXT_UUID}" 2>/dev/null; then
         log_ok "extension enabled"

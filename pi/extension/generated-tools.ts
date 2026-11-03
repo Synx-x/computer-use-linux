@@ -8,8 +8,8 @@ export interface GeneratedMcpToolDefinition {
 }
 
 export const GENERATED_SERVER_VERSION = "0.8.2";
-export const GENERATED_TOOL_CATALOG_HASH = "8017070737930651b3ef648e6888299aeacb02c052668dfbb6c2be0702a68856";
-export const GENERATED_SHELL_TOOL_CATALOG_HASH = "c2069ec4333093120839c94ca0a14ad31843b69d674e17fd9937498f074f7d8c";
+export const GENERATED_TOOL_CATALOG_HASH = "90b0265221e8e17d114e71c529490cdaf9950e38dedac2cd2c6e645b384c79f1";
+export const GENERATED_SHELL_TOOL_CATALOG_HASH = "d739bb8c12dc011c66aef97e42c7cf1686f89133f7d54f97f7eed83061b8e476";
 export const GENERATED_MCP_TOOLS =
 [
   {
@@ -376,14 +376,65 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Focus a Linux desktop window by window_id, pid, app_id, wm_class, title, or terminal selectors when the compositor permits it.",
+    "description": "Focus a Linux desktop window by window_id, pid, app_id, wm_class, title, or terminal selectors when the compositor permits it. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
+      "$defs": {
+        "ScreenshotOutputFormat": {
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "type": "string"
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "app_id": {
           "default": null,
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScreenshotOutputFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Post-action screenshot image format (default png). Use jpeg with quality to trade exact pixels for smaller payloads."
+        },
+        "include_tree": {
+          "description": "Include a fresh compacted AT-SPI accessibility tree snapshot after the action (default false). Also refreshes cached element_index values.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "description": "Maximum returned post-action screenshot image bytes before base64 (default 2 MiB, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_height": {
+          "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_width": {
+          "description": "Maximum returned post-action screenshot width in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -394,6 +445,41 @@ export const GENERATED_MCP_TOOLS =
             "integer",
             "null"
           ]
+        },
+        "quality": {
+          "description": "JPEG quality from 1 to 95 (default 80) for post-action screenshots. Ignored for png.",
+          "maximum": 95,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scale": {
+          "description": "Additional downscale factor from 0.0 to 1.0, applied before max dimensions.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "screenshot_after": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "window",
+                "screen"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
         },
         "terminal_command": {
           "default": null,
@@ -433,6 +519,7 @@ export const GENERATED_MCP_TOOLS =
         },
         "window_id": {
           "default": null,
+          "maximum": 9007199254740991,
           "minimum": 0,
           "type": [
             "integer",
@@ -458,8 +545,24 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Click an element by index, semantic selector, or desktop coordinate pixels from screenshot metadata. Plain left activation prefers a native AT-SPI click/press/toggle action, avoiding toolkit coordinate scaling. Entry activate and slider jump actions are not substituted for pointer clicks. Explicit coordinates, right clicks, and multi-clicks retain pointer semantics.",
+    "description": "Click an element by index, semantic selector, or desktop coordinate pixels from screenshot metadata. Plain left activation prefers a native AT-SPI click/press/toggle action, avoiding toolkit coordinate scaling. Entry activate and slider jump actions are not substituted for pointer clicks. Explicit coordinates, right clicks, and multi-clicks retain pointer semantics. Explicit x/y default to raw screenshot capture pixels; coordinate_space=\"atspi\" with element_index or a semantic selector maps a global AT-SPI screen point through the element's KWin window and output geometry on KDE Wayland. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
+      "$defs": {
+        "ClickCoordinateSpace": {
+          "enum": [
+            "capture",
+            "atspi"
+          ],
+          "type": "string"
+        },
+        "ScreenshotOutputFormat": {
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "type": "string"
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "app_id": {
@@ -484,8 +587,55 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "coordinate_space": {
+          "$ref": "#/$defs/ClickCoordinateSpace",
+          "default": "capture",
+          "description": "Pixel space for explicit x/y: raw screenshot capture pixels (default),\nor global AT-SPI screen coordinates mapped through the element's KWin window."
+        },
         "element_index": {
           "default": null,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScreenshotOutputFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Post-action screenshot image format (default png). Use jpeg with quality to trade exact pixels for smaller payloads."
+        },
+        "include_tree": {
+          "description": "Include a fresh compacted AT-SPI accessibility tree snapshot after the action (default false). Also refreshes cached element_index values.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "description": "Maximum returned post-action screenshot image bytes before base64 (default 2 MiB, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_height": {
+          "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_width": {
+          "description": "Maximum returned post-action screenshot width in pixels (default 1920, hard-capped).",
           "minimum": 0,
           "type": [
             "integer",
@@ -507,6 +657,15 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "quality": {
+          "description": "JPEG quality from 1 to 95 (default 80) for post-action screenshots. Ignored for png.",
+          "maximum": 95,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "relative": {
           "default": null,
           "description": "Interpret `x`/`y` from the clipped window screenshot crop origin, in\ncoordinate pixels before preview resizing. Divide preview pixels by its\nscale first. This is not a toolkit widget or raw GDK surface origin.\nRequires a window target; missing targets are rejected.",
@@ -521,6 +680,32 @@ export const GENERATED_MCP_TOOLS =
             "string",
             "null"
           ]
+        },
+        "scale": {
+          "description": "Additional downscale factor from 0.0 to 1.0, applied before max dimensions.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "screenshot_after": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "window",
+                "screen"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
         },
         "states": {
           "default": [],
@@ -538,6 +723,7 @@ export const GENERATED_MCP_TOOLS =
         },
         "window_id": {
           "default": null,
+          "maximum": 9007199254740991,
           "minimum": 0,
           "type": [
             "integer",
@@ -600,8 +786,17 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Drag from one point to another using pixel coordinates.",
+    "description": "Drag from one point to another using pixel coordinates. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
+      "$defs": {
+        "ScreenshotOutputFormat": {
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "type": "string"
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "end_x": {
@@ -611,6 +806,83 @@ export const GENERATED_MCP_TOOLS =
         "end_y": {
           "format": "int32",
           "type": "integer"
+        },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScreenshotOutputFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Post-action screenshot image format (default png). Use jpeg with quality to trade exact pixels for smaller payloads."
+        },
+        "include_tree": {
+          "description": "Include a fresh compacted AT-SPI accessibility tree snapshot after the action (default false). Also refreshes cached element_index values.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "description": "Maximum returned post-action screenshot image bytes before base64 (default 2 MiB, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_height": {
+          "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_width": {
+          "description": "Maximum returned post-action screenshot width in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "quality": {
+          "description": "JPEG quality from 1 to 95 (default 80) for post-action screenshots. Ignored for png.",
+          "maximum": 95,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scale": {
+          "description": "Additional downscale factor from 0.0 to 1.0, applied before max dimensions.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "screenshot_after": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "window",
+                "screen"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
         },
         "start_x": {
           "format": "int32",
@@ -652,7 +924,7 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Start an app use session if needed, then get a size-bounded screenshot and accessibility state for a Linux app. Scope the accessibility tree with app_name_or_bundle_identifier or a window_id/pid/app_id/wm_class/title target; omitting a target returns the whole desktop tree and can flood context. Screenshot results include coordinate_width, coordinate_height, scale, format, and quality when the returned image is downscaled or compressed; callers can request jpeg/quality for compression before resizing.",
+    "description": "Start an app use session if needed, then get a size-bounded screenshot and accessibility state for a Linux app. Scope the accessibility tree with app_name_or_bundle_identifier or a window_id/pid/app_id/wm_class/title target; omitting a target returns the whole desktop tree and can flood context. Nodes are compact (empty fields left out, actions by name; verbose=true returns every field). Pass interactive_only=true for only actionable nodes, headings and status regions, with the same element_index values. A title or window_id target narrows an app with several windows under one AT-SPI root (Chromium) to that window, keeping the app's popups and dialogs. A tree too large to return inline is written whole to the private file in accessibility_tree_spill. Screenshot results include coordinate_width, coordinate_height, scale, format, and quality when the returned image is downscaled or compressed; callers can request jpeg/quality for compression before resizing.",
     "inputSchema": {
       "$defs": {
         "ScreenshotOutputFormat": {
@@ -701,6 +973,14 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "interactive_only": {
+          "default": null,
+          "description": "Return only nodes that can be acted on (an action, editable text, or a\nvalue), plus headings, status/live regions, windows and dialogs.\nContainers are collapsed: each node's parent_index points at its\nnearest kept ancestor. element_index values are the same as in the full\ntree, so they work with click, perform_action and set_value.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "max_bytes": {
           "default": null,
           "description": "Maximum returned screenshot image bytes before base64 (default 2 MiB, hard-capped).",
@@ -730,7 +1010,7 @@ export const GENERATED_MCP_TOOLS =
         },
         "max_nodes": {
           "default": null,
-          "description": "Maximum raw AT-SPI nodes to inspect before compaction (default 1000, hard max 2000).",
+          "description": "Maximum raw AT-SPI nodes to inspect before compaction (default 1000, hard max 10000).",
           "minimum": 0,
           "type": [
             "integer",
@@ -817,7 +1097,7 @@ export const GENERATED_MCP_TOOLS =
         },
         "verbose": {
           "default": null,
-          "description": "Include the full diagnostics report (large). Default false: only the\ncompact readiness block is returned.",
+          "description": "Include the full diagnostics report (large) and return tree nodes in the\nfull encoding, with null and empty fields and action descriptions and\nkeybindings. Default false: only the compact readiness block, and\ncompact nodes.",
           "type": [
             "boolean",
             "null"
@@ -826,6 +1106,7 @@ export const GENERATED_MCP_TOOLS =
         "window_id": {
           "default": null,
           "description": "Compositor window id. Also scopes the accessibility tree to that window's\napplication when possible.",
+          "maximum": 9007199254740991,
           "minimum": 0,
           "type": [
             "integer",
@@ -844,6 +1125,31 @@ export const GENERATED_MCP_TOOLS =
       "type": "object"
     },
     "name": "get_app_state"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "description": "Return a page of the accessibility tree from the latest get_app_state or include_tree snapshot, starting at node offset (default 0). Use it when a tree was too large to return inline (accessibility_tree_spill is set) and the host cannot read the spill file; page with next_offset until it is null. Element indices match the snapshot, so element_index actions work on these nodes. It does not read the desktop again.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "offset": {
+          "default": null,
+          "description": "First node to return, counted from the start of the cached tree (default 0).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "get_tree_page"
   },
   {
     "annotations": {
@@ -880,14 +1186,65 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Move a window to a new desktop position (frame top-left in desktop coordinates). Useful to recover windows that are partially off-screen. Works through the computer-use-linux GNOME Shell extension or a generic X11/EWMH window manager (wmctrl).",
+    "description": "Move a window to a new desktop position (frame top-left in desktop coordinates). Useful to recover windows that are partially off-screen. Works through the computer-use-linux GNOME Shell extension or a generic X11/EWMH window manager (wmctrl). Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
+      "$defs": {
+        "ScreenshotOutputFormat": {
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "type": "string"
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "app_id": {
           "default": null,
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScreenshotOutputFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Post-action screenshot image format (default png). Use jpeg with quality to trade exact pixels for smaller payloads."
+        },
+        "include_tree": {
+          "description": "Include a fresh compacted AT-SPI accessibility tree snapshot after the action (default false). Also refreshes cached element_index values.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "description": "Maximum returned post-action screenshot image bytes before base64 (default 2 MiB, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_height": {
+          "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_width": {
+          "description": "Maximum returned post-action screenshot width in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -898,6 +1255,41 @@ export const GENERATED_MCP_TOOLS =
             "integer",
             "null"
           ]
+        },
+        "quality": {
+          "description": "JPEG quality from 1 to 95 (default 80) for post-action screenshots. Ignored for png.",
+          "maximum": 95,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scale": {
+          "description": "Additional downscale factor from 0.0 to 1.0, applied before max dimensions.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "screenshot_after": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "window",
+                "screen"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
         },
         "terminal_command": {
           "default": null,
@@ -937,6 +1329,7 @@ export const GENERATED_MCP_TOOLS =
         },
         "window_id": {
           "default": null,
+          "maximum": 9007199254740991,
           "minimum": 0,
           "type": [
             "integer",
@@ -976,11 +1369,27 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Invoke an accessibility action exposed by an element selected by index, identifier, or semantic selector. Defaults to the primary action unless action is provided.",
+    "description": "Invoke an accessibility action exposed by an element selected by index, identifier, or semantic selector. Defaults to the primary action unless action is provided. A stale semantic target can recover once with verified process/window ownership. Recovery invalidates cached indices; call get_app_state before further element_index actions. Pass the target app (pid, window_id, app_id, wm_class, or window_title, as for click) to refuse an element_index or selector from another app's or window's get_app_state snapshot, and an element_identifier owned by another pid; the window is not focused. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
+      "$defs": {
+        "ScreenshotOutputFormat": {
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "type": "string"
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "action": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "app_id": {
           "default": null,
           "type": [
             "string",
@@ -1002,10 +1411,69 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScreenshotOutputFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Post-action screenshot image format (default png). Use jpeg with quality to trade exact pixels for smaller payloads."
+        },
+        "include_tree": {
+          "description": "Include a fresh compacted AT-SPI accessibility tree snapshot after the action (default false). Also refreshes cached element_index values.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "description": "Maximum returned post-action screenshot image bytes before base64 (default 2 MiB, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_height": {
+          "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_width": {
+          "description": "Maximum returned post-action screenshot width in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "name": {
           "default": null,
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "pid": {
+          "default": null,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "quality": {
+          "description": "JPEG quality from 1 to 95 (default 80) for post-action screenshots. Ignored for png.",
+          "maximum": 95,
+          "minimum": 1,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -1016,6 +1484,32 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "scale": {
+          "description": "Additional downscale factor from 0.0 to 1.0, applied before max dimensions.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "screenshot_after": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "window",
+                "screen"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
+        },
         "states": {
           "default": [],
           "items": {
@@ -1024,6 +1518,29 @@ export const GENERATED_MCP_TOOLS =
           "type": "array"
         },
         "text": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "window_id": {
+          "default": null,
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "window_title": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "wm_class": {
           "default": null,
           "type": [
             "string",
@@ -1042,8 +1559,17 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Press a key or key-combination on the keyboard, optionally after focusing a target window or terminal selector. Key grammar (case-insensitive; hyphens/spaces ignored): combos join with '+', e.g. Ctrl+L or Ctrl+Shift+T. Modifiers: ctrl/control, alt/option, shift, meta/super/cmd/command. Named keys: enter/return, escape/esc, tab, backspace, delete/del, space, home, end, pageup, pagedown, arrowleft/left, arrowright/right, arrowup/up, arrowdown/down, f1-f12. Plus single US letters a-z and digits 0-9. Anything else returns an error (never silently dropped). On Wayland, chords are sent through an active remote desktop portal keyboard session when one is available (or when ydotool is absent), falling back to ydotool otherwise. Note: compositor-level shortcuts (e.g. Super+Up) may be consumed by GNOME before reaching the app.",
+    "description": "Press a key or key-combination on the keyboard, optionally after focusing a target window or terminal selector. Key grammar (case-insensitive; hyphens/spaces ignored): combos join with '+', e.g. Ctrl+L or Ctrl+Shift+T. Modifiers: ctrl/control, alt/option, shift, meta/super/cmd/command. Named keys: enter/return, escape/esc, tab, backspace, delete/del, space, home, end, pageup, pagedown, arrowleft/left, arrowright/right, arrowup/up, arrowdown/down, f1-f12. Plus single US letters a-z and digits 0-9. Anything else returns an error (never silently dropped). On Wayland, chords are sent through an active remote desktop portal keyboard session when one is available (or when ydotool is absent), falling back to ydotool otherwise. When ydotool is absent and the session has no RemoteDesktop portal (for example wlroots compositors), chords go through wtype instead. Portal chords send modifiers and named keys as keysyms so remapped keys (e.g. Caps Lock swapped with Control) follow the active keymap; letters and digits are physical US positions. Note: compositor-level shortcuts (e.g. Super+Up) may be consumed by GNOME before reaching the app. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
+      "$defs": {
+        "ScreenshotOutputFormat": {
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "type": "string"
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "app_id": {
@@ -1053,8 +1579,50 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScreenshotOutputFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Post-action screenshot image format (default png). Use jpeg with quality to trade exact pixels for smaller payloads."
+        },
+        "include_tree": {
+          "description": "Include a fresh compacted AT-SPI accessibility tree snapshot after the action (default false). Also refreshes cached element_index values.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "key": {
           "type": "string"
+        },
+        "max_bytes": {
+          "description": "Maximum returned post-action screenshot image bytes before base64 (default 2 MiB, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_height": {
+          "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_width": {
+          "description": "Maximum returned post-action screenshot width in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "pid": {
           "default": null,
@@ -1063,6 +1631,41 @@ export const GENERATED_MCP_TOOLS =
             "integer",
             "null"
           ]
+        },
+        "quality": {
+          "description": "JPEG quality from 1 to 95 (default 80) for post-action screenshots. Ignored for png.",
+          "maximum": 95,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scale": {
+          "description": "Additional downscale factor from 0.0 to 1.0, applied before max dimensions.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "screenshot_after": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "window",
+                "screen"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
         },
         "terminal_command": {
           "default": null,
@@ -1102,6 +1705,7 @@ export const GENERATED_MCP_TOOLS =
         },
         "window_id": {
           "default": null,
+          "maximum": 9007199254740991,
           "minimum": 0,
           "type": [
             "integer",
@@ -1130,8 +1734,17 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Resize a window to a new frame width/height in desktop pixels, unmaximizing it first if needed. Useful to fit a window fully on-screen. Works through the computer-use-linux GNOME Shell extension or a generic X11/EWMH window manager (wmctrl).",
+    "description": "Resize a window to a new frame width/height in desktop pixels, unmaximizing it first if needed. Useful to fit a window fully on-screen. Works through the computer-use-linux GNOME Shell extension or a generic X11/EWMH window manager (wmctrl). Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
+      "$defs": {
+        "ScreenshotOutputFormat": {
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "type": "string"
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "app_id": {
@@ -1141,10 +1754,52 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScreenshotOutputFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Post-action screenshot image format (default png). Use jpeg with quality to trade exact pixels for smaller payloads."
+        },
         "height": {
           "description": "New frame height in desktop pixels.",
           "format": "int32",
           "type": "integer"
+        },
+        "include_tree": {
+          "description": "Include a fresh compacted AT-SPI accessibility tree snapshot after the action (default false). Also refreshes cached element_index values.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "description": "Maximum returned post-action screenshot image bytes before base64 (default 2 MiB, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_height": {
+          "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_width": {
+          "description": "Maximum returned post-action screenshot width in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "pid": {
           "default": null,
@@ -1153,6 +1808,41 @@ export const GENERATED_MCP_TOOLS =
             "integer",
             "null"
           ]
+        },
+        "quality": {
+          "description": "JPEG quality from 1 to 95 (default 80) for post-action screenshots. Ignored for png.",
+          "maximum": 95,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scale": {
+          "description": "Additional downscale factor from 0.0 to 1.0, applied before max dimensions.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "screenshot_after": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "window",
+                "screen"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
         },
         "terminal_command": {
           "default": null,
@@ -1197,6 +1887,7 @@ export const GENERATED_MCP_TOOLS =
         },
         "window_id": {
           "default": null,
+          "maximum": 9007199254740991,
           "minimum": 0,
           "type": [
             "integer",
@@ -1337,6 +2028,7 @@ export const GENERATED_MCP_TOOLS =
         },
         "window_id": {
           "default": null,
+          "maximum": 9007199254740991,
           "minimum": 0,
           "type": [
             "integer",
@@ -1362,8 +2054,17 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Scroll an element in a direction by a number of pages. With a window target and no x/y/element_index, scrolls at the centre of the targeted window.",
+    "description": "Scroll an element in a direction by a number of pages. With a window target and no x/y/element_index, scrolls at the centre of the targeted window. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
+      "$defs": {
+        "ScreenshotOutputFormat": {
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "type": "string"
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "app_id": {
@@ -1384,9 +2085,53 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScreenshotOutputFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Post-action screenshot image format (default png). Use jpeg with quality to trade exact pixels for smaller payloads."
+        },
+        "include_tree": {
+          "description": "Include a fresh compacted AT-SPI accessibility tree snapshot after the action (default false). Also refreshes cached element_index values.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "description": "Maximum returned post-action screenshot image bytes before base64 (default 2 MiB, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_height": {
+          "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_width": {
+          "description": "Maximum returned post-action screenshot width in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "pages": {
           "default": null,
           "format": "double",
+          "maximum": 100,
+          "minimum": -100,
           "type": [
             "number",
             "null"
@@ -1400,6 +2145,15 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "quality": {
+          "description": "JPEG quality from 1 to 95 (default 80) for post-action screenshots. Ignored for png.",
+          "maximum": 95,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "relative": {
           "default": null,
           "description": "Interpret `x`/`y` from the clipped window screenshot crop origin, in\ncoordinate pixels before preview resizing. Divide preview pixels by its\nscale first. This is not a toolkit widget or raw GDK surface origin.\nRequires a window target; missing targets are rejected.",
@@ -1408,8 +2162,35 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "scale": {
+          "description": "Additional downscale factor from 0.0 to 1.0, applied before max dimensions.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "screenshot_after": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "window",
+                "screen"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
+        },
         "window_id": {
           "default": null,
+          "maximum": 9007199254740991,
           "minimum": 0,
           "type": [
             "integer",
@@ -1461,10 +2242,26 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Set the value of a settable accessibility element selected by index, identifier, or semantic selector.",
+    "description": "Set the value of a settable accessibility element selected by index, identifier, or semantic selector. Editable-text writes are verified by exact readback; password fields are explicitly unverifiable. Pass the target app (pid, window_id, app_id, wm_class, or window_title, as for click) to refuse an element_index or selector from another app's or window's get_app_state snapshot, and an element_identifier owned by another pid; the window is not focused. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
+      "$defs": {
+        "ScreenshotOutputFormat": {
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "type": "string"
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "app_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "element_identifier": {
           "default": null,
           "type": [
@@ -1480,10 +2277,69 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScreenshotOutputFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Post-action screenshot image format (default png). Use jpeg with quality to trade exact pixels for smaller payloads."
+        },
+        "include_tree": {
+          "description": "Include a fresh compacted AT-SPI accessibility tree snapshot after the action (default false). Also refreshes cached element_index values.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "description": "Maximum returned post-action screenshot image bytes before base64 (default 2 MiB, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_height": {
+          "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_width": {
+          "description": "Maximum returned post-action screenshot width in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "name": {
           "default": null,
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "pid": {
+          "default": null,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "quality": {
+          "description": "JPEG quality from 1 to 95 (default 80) for post-action screenshots. Ignored for png.",
+          "maximum": 95,
+          "minimum": 1,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -1493,6 +2349,32 @@ export const GENERATED_MCP_TOOLS =
             "string",
             "null"
           ]
+        },
+        "scale": {
+          "description": "Additional downscale factor from 0.0 to 1.0, applied before max dimensions.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "screenshot_after": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "window",
+                "screen"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
         },
         "states": {
           "default": [],
@@ -1510,6 +2392,29 @@ export const GENERATED_MCP_TOOLS =
         },
         "value": {
           "type": "string"
+        },
+        "window_id": {
+          "default": null,
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "window_title": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "wm_class": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1554,14 +2459,65 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Type literal text using keyboard input, optionally after focusing a target window or terminal selector.",
+    "description": "Type literal text using keyboard input, optionally after focusing a target window or terminal selector. Success confirms dispatch, not field-content verification; re-observe the target before retrying. X11 xdotool can silently substitute symbols under non-US or changing XKB layouts; inspect the text before pressing Enter or submitting it. The wtype backend rejects NUL and text over 131071 UTF-8 bytes before focus or indicators; Hyprland rejects confirmed password fields; ambiguous fields and terminals use private stdin for at most 100 Unicode characters per call. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
+      "$defs": {
+        "ScreenshotOutputFormat": {
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "type": "string"
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "app_id": {
           "default": null,
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScreenshotOutputFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Post-action screenshot image format (default png). Use jpeg with quality to trade exact pixels for smaller payloads."
+        },
+        "include_tree": {
+          "description": "Include a fresh compacted AT-SPI accessibility tree snapshot after the action (default false). Also refreshes cached element_index values.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "description": "Maximum returned post-action screenshot image bytes before base64 (default 2 MiB, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_height": {
+          "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_width": {
+          "description": "Maximum returned post-action screenshot width in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -1572,6 +2528,41 @@ export const GENERATED_MCP_TOOLS =
             "integer",
             "null"
           ]
+        },
+        "quality": {
+          "description": "JPEG quality from 1 to 95 (default 80) for post-action screenshots. Ignored for png.",
+          "maximum": 95,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scale": {
+          "description": "Additional downscale factor from 0.0 to 1.0, applied before max dimensions.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "screenshot_after": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "window",
+                "screen"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
         },
         "terminal_command": {
           "default": null,
@@ -1614,6 +2605,7 @@ export const GENERATED_MCP_TOOLS =
         },
         "window_id": {
           "default": null,
+          "maximum": 9007199254740991,
           "minimum": 0,
           "type": [
             "integer",

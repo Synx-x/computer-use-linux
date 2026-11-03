@@ -6,11 +6,11 @@
 //! scaling — clicks land in the wrong place on multi-monitor / HiDPI setups.
 //!
 //! Here we create our own uinput device that exposes a true `ABS_X`/`ABS_Y`
-//! axis whose range equals the **logical desktop size** (the same coordinate
-//! space the portal screenshot reports). The compositor maps an absolute
-//! device's axis range across the whole logical layout, so `ABS(x, y)` lands at
-//! screenshot pixel `(x, y)` regardless of scaling — and with no approval
-//! dialog (we already hold `/dev/uinput` access).
+//! axis whose range matches the full screenshot's pixel dimensions. The
+//! compositor maps that range across its logical output layout. Callers keep
+//! using capture-pixel coordinates, which can differ from logical coordinates
+//! on scaled outputs. Returned landings describe the emitted coordinates;
+//! they are not a readback of the compositor's actual pointer position.
 
 use std::thread::sleep;
 use std::time::Duration;
@@ -28,7 +28,7 @@ pub(crate) struct PointerLanding {
     pub(crate) emitted: (i32, i32),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct AbsPointerGeometry {
     max_x: i32,
     max_y: i32,
@@ -44,6 +44,10 @@ impl AbsPointerGeometry {
 
     fn axis_maxima(self) -> (i32, i32) {
         (self.max_x, self.max_y)
+    }
+
+    fn matches_dimensions(self, width: i32, height: i32) -> bool {
+        self == Self::from_dimensions(width, height)
     }
 
     fn clamp_coordinates(self, x: i32, y: i32) -> (i32, i32) {
@@ -64,9 +68,8 @@ pub struct AbsPointer {
 }
 
 impl AbsPointer {
-    /// Create the absolute pointer sized to the logical desktop `width`×`height`
-    /// (the portal screenshot dimensions). Blocks ~`settle` ms so libinput picks
-    /// the device up before the first event.
+    /// Create the absolute pointer sized to the capture's `width`×`height`.
+    /// Waits 500 ms for libinput to enumerate the device before its first event.
     pub fn create(width: i32, height: i32) -> Result<Self> {
         let geometry = AbsPointerGeometry::from_dimensions(width, height);
         let (max_x, max_y) = geometry.axis_maxima();
@@ -98,7 +101,11 @@ impl AbsPointer {
         Ok(Self { device, geometry })
     }
 
-    /// Move the pointer to absolute logical coordinates `(x, y)` and report
+    pub fn matches_dimensions(&self, width: i32, height: i32) -> bool {
+        self.geometry.matches_dimensions(width, height)
+    }
+
+    /// Move the pointer to capture-pixel coordinates `(x, y)` and report
     /// both the requested point and the values emitted after edge clamping.
     pub fn move_to(&mut self, x: i32, y: i32) -> Result<PointerLanding> {
         let landing = self.geometry.landing_for(x, y);
@@ -146,13 +153,23 @@ impl AbsPointer {
         // values explicitly so their intentional omission stays visible.
         let _start_landing = self.move_to(start.0, start.1)?;
         sleep(Duration::from_millis(30));
-        self.device
-            .emit(&[InputEvent::new_now(EventType::KEY.0, code, 1)])?;
-        sleep(Duration::from_millis(40));
-        let _end_landing = self.move_to(end.0, end.1)?;
-        sleep(Duration::from_millis(40));
-        self.device
-            .emit(&[InputEvent::new_now(EventType::KEY.0, code, 0)])?;
+        let motion = (|| -> Result<()> {
+            self.device
+                .emit(&[InputEvent::new_now(EventType::KEY.0, code, 1)])?;
+            sleep(Duration::from_millis(40));
+            for (x, y) in crate::pointer_path::drag_points(start, end) {
+                let _landing = self.move_to(x, y)?;
+                sleep(crate::pointer_path::DRAG_STEP_DELAY);
+            }
+            Ok(())
+        })();
+        // A failed press emission may have written an event. Attempt release
+        // after either a press or motion failure.
+        let released = self
+            .device
+            .emit(&[InputEvent::new_now(EventType::KEY.0, code, 0)]);
+        motion?;
+        released?;
         Ok(())
     }
 }
@@ -193,6 +210,15 @@ mod tests {
         let geometry = AbsPointerGeometry::from_dimensions(1920, 1080);
 
         assert_eq!(geometry.axis_maxima(), (1919, 1079));
+    }
+
+    #[test]
+    fn stale_capture_geometry_is_rejected_before_pointer_reuse() {
+        let cached = AbsPointerGeometry::from_dimensions(3840, 2160);
+
+        assert!(cached.matches_dimensions(3840, 2160));
+        assert!(!cached.matches_dimensions(2560, 1440));
+        assert!(!cached.matches_dimensions(3840, 1080));
     }
 
     #[test]

@@ -2,17 +2,21 @@ pub mod backends;
 pub mod registry;
 pub mod target;
 pub mod types;
+pub(crate) mod wayland_session;
 
 #[allow(unused_imports)]
 pub use registry::{
     COSMIC_WAYLAND_BACKEND, GNOME_SHELL_EXTENSION_BACKEND, GNOME_SHELL_INTROSPECT_BACKEND,
-    HYPRLAND_BACKEND, I3_BACKEND, KWIN_BACKEND, WINDOW_PERMISSION_HINT, X11_BACKEND,
+    HYPRLAND_BACKEND, I3_BACKEND, KWIN_BACKEND, LABWC_BACKEND, NIRI_BACKEND, UNAVAILABLE_BACKEND,
+    WINDOW_PERMISSION_HINT, WLR_FOREIGN_TOPLEVEL_BACKEND, X11_BACKEND,
 };
 #[allow(unused_imports)]
 pub use target::{
-    focus_window_target, focused_window, list_windows, resolve_window_target,
-    window_permission_hint,
+    focus_window_target, focused_window, focused_window_with_backend, list_windows,
+    resolve_window_target, window_permission_hint,
 };
+#[allow(unused_imports)]
+pub(crate) use types::app_id_leaf;
 #[allow(unused_imports)]
 pub use types::{WindowBounds, WindowFocusResult, WindowInfo, WindowTarget};
 
@@ -25,7 +29,7 @@ mod tests {
         descriptors, list_note, COSMIC_WAYLAND_BACKEND, GNOME_SHELL_EXTENSION_BACKEND,
         GNOME_SHELL_INTROSPECT_BACKEND,
     };
-    use super::target::ensure_backend_can_focus_target;
+    use super::target::{ensure_backend_can_focus_target, focused_in};
     use super::*;
     use crate::terminal::{TerminalProcess, TerminalWindowContext};
     use std::collections::HashMap;
@@ -51,7 +55,10 @@ mod tests {
                 COSMIC_WAYLAND_BACKEND,
                 KWIN_BACKEND,
                 HYPRLAND_BACKEND,
+                NIRI_BACKEND,
                 I3_BACKEND,
+                LABWC_BACKEND,
+                WLR_FOREIGN_TOPLEVEL_BACKEND,
                 X11_BACKEND,
             ]
         );
@@ -61,6 +68,25 @@ mod tests {
     fn registry_serves_backend_list_notes() {
         assert!(list_note(COSMIC_WAYLAND_BACKEND).contains("COSMIC Wayland helper"));
         assert!(list_note("missing-backend").contains("GNOME Shell Introspect"));
+    }
+
+    #[test]
+    fn focused_query_names_the_answering_backend_without_a_focused_window() {
+        let mut unfocused = window(1, "Editor", "editor", "editor");
+        unfocused.backend = NIRI_BACKEND.to_string();
+        let mut focused = unfocused.clone();
+        focused.window_id = 2;
+        focused.focused = true;
+
+        let (backend, window) = focused_in(vec![unfocused.clone()]);
+        assert_eq!(backend, NIRI_BACKEND);
+        assert!(window.is_none());
+
+        let (backend, window) = focused_in(vec![unfocused, focused]);
+        assert_eq!(backend, NIRI_BACKEND);
+        assert_eq!(window.map(|window| window.window_id), Some(2));
+
+        assert_eq!(focused_in(Vec::new()).0, UNAVAILABLE_BACKEND);
     }
 
     fn window(window_id: u64, title: &str, app_id: &str, wm_class: &str) -> WindowInfo {
@@ -256,65 +282,131 @@ mod tests {
     }
 
     #[test]
-    fn resolves_large_window_id_after_json_number_rounding() {
-        let exact_window_id = 7_511_476_032_840_641_491;
-        let rounded_window_id = 7_511_476_032_840_642_000;
-        assert_ne!(exact_window_id, rounded_window_id);
-        assert_eq!(exact_window_id as f64, rounded_window_id as f64);
+    fn app_id_alias_matches_reverse_dns_leaf_case_insensitively() {
+        let windows = vec![window(1, "KWrite", "org.kde.kwrite", "kwrite")];
+        for app_id in ["kwrite", "KWRITE", "org.kde.kwrite"] {
+            let matched = resolve_window_target(
+                &windows,
+                &WindowTarget {
+                    app_id: Some(app_id.to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(matched.window_id, 1);
+        }
 
-        let windows = vec![window(
-            exact_window_id,
-            "Untitled — Kate",
-            "org.kde.kate",
-            "org.kde.kate",
+        let ghostty = vec![window(
+            2,
+            "Ghostty",
+            "com.mitchellh.ghostty.desktop",
+            "Ghostty",
         )];
-
-        let matched = resolve_window_target(
-            &windows,
+        assert!(resolve_window_target(
+            &ghostty,
             &WindowTarget {
-                window_id: Some(rounded_window_id),
+                app_id: Some("ghostty".to_string()),
                 ..Default::default()
             },
         )
-        .unwrap();
-
-        assert_eq!(matched.window_id, exact_window_id);
+        .is_ok());
+        assert!(resolve_window_target(
+            &ghostty,
+            &WindowTarget {
+                app_id: Some("desktop".to_string()),
+                ..Default::default()
+            },
+        )
+        .is_err());
     }
 
     #[test]
-    fn rounded_window_id_can_be_disambiguated_by_title() {
-        let first_window_id = 7_511_476_032_840_641_491;
-        let second_window_id = 7_511_476_032_840_641_999;
-        let rounded_window_id = 7_511_476_032_840_642_000;
-        assert_eq!(first_window_id as f64, rounded_window_id as f64);
-        assert_eq!(second_window_id as f64, rounded_window_id as f64);
-
+    fn exact_app_id_match_precedes_leaf_aliases() {
         let windows = vec![
-            window(
-                first_window_id,
-                "First - Kate",
-                "org.kde.kate",
-                "org.kde.kate",
-            ),
-            window(
-                second_window_id,
-                "Second - Kate",
-                "org.kde.kate",
-                "org.kde.kate",
-            ),
+            window(1, "Other KWrite", "org.kde.kwrite", "kwrite"),
+            window(2, "Exact KWrite", "kwrite", "kwrite"),
         ];
 
         let matched = resolve_window_target(
             &windows,
             &WindowTarget {
-                window_id: Some(rounded_window_id),
-                title: Some("Second".to_string()),
+                app_id: Some("kwrite".to_string()),
                 ..Default::default()
             },
         )
         .unwrap();
 
-        assert_eq!(matched.window_id, second_window_id);
+        assert_eq!(matched.window_id, 2);
+    }
+
+    #[test]
+    fn app_id_alias_rejects_ambiguous_applications() {
+        let windows = vec![
+            window(1, "KDE KWrite", "org.kde.kwrite", "kwrite"),
+            window(2, "Other KWrite", "com.example.kwrite", "kwrite"),
+        ];
+
+        let error = resolve_window_target(
+            &windows,
+            &WindowTarget {
+                app_id: Some("kwrite".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("matched multiple applications"));
+        assert!(error.contains("full app_id"));
+    }
+
+    #[test]
+    fn app_id_alias_allows_multiple_windows_of_one_application() {
+        let windows = vec![
+            window(1, "First", "org.kde.kwrite", "kwrite"),
+            window(2, "Second", "org.kde.kwrite", "kwrite"),
+        ];
+
+        let matched = resolve_window_target(
+            &windows,
+            &WindowTarget {
+                app_id: Some("kwrite".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(matched.window_id, 1);
+    }
+
+    #[test]
+    fn window_id_input_rejects_integers_above_javascript_safe_range() {
+        // Issue #341: the Firefox ID a JavaScript client received for a KWin
+        // window, after rounding. 18446744073709552000 is u64::MAX after
+        // JavaScript rounding, which serde_json reads as a float; negative
+        // and fractional numbers are not window IDs either.
+        for window_id in [
+            "17289304398224070000",
+            "18446744073709552000",
+            "9007199254740992",
+            "-1",
+            "1.5",
+        ] {
+            let error =
+                serde_json::from_str::<WindowTarget>(&format!(r#"{{"window_id":{window_id}}}"#))
+                    .unwrap_err()
+                    .to_string();
+            assert!(error.contains("0 to 9007199254740991"), "{error}");
+            assert!(error.contains("re-run list_windows"), "{error}");
+        }
+
+        let max =
+            serde_json::from_str::<WindowTarget>(r#"{"window_id":9007199254740991}"#).unwrap();
+        assert_eq!(max.window_id, Some(types::MAX_WINDOW_ID));
+        let null = serde_json::from_str::<WindowTarget>(r#"{"window_id":null}"#).unwrap();
+        assert_eq!(null.window_id, None);
+        let missing = serde_json::from_str::<WindowTarget>("{}").unwrap();
+        assert_eq!(missing.window_id, None);
     }
 
     #[test]
