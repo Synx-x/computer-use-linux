@@ -59,6 +59,16 @@ Pi does not start the desktop process when the loader runs. The first real tool
 call starts one computer-use-linux process, and the package reuses it for the
 session so `get_app_state` element indices and portal sessions remain valid.
 
+Codemode scripts receive `{ text, images, isError }`. Each image is an MCP image
+block that can be passed directly to `image()`:
+
+```js
+const result = await tools.computer_use_linux_screenshot({});
+if (result.isError) throw new Error(result.text);
+text(result.text);
+for (const block of result.images) image(block);
+```
+
 ## Safe operating loop
 
 1. Enable `get_app_state`, `list_windows`, and any likely action tools.
@@ -102,6 +112,12 @@ The extension looks for `computer-use-linux` in this order:
 
 1. `COMPUTER_USE_LINUX_BIN`
 2. The binary downloaded inside the installed npm package
+3. `computer-use-linux` on `PATH`, from `npm install -g` or `cargo install`
+
+A temporary extension (`pi -e npm:@agent-sh/computer-use-linux`) is staged
+without the downloaded binary, so it relies on the `PATH` step. The extension
+still checks that the server version and tool catalog match, so a mismatched
+install fails with that reason instead of starting.
 
 Reinstall the package if the bundled binary is missing:
 
@@ -131,5 +147,8 @@ Ready output has:
 - `can_build_accessibility_tree: true`
 - `can_query_windows: true`
 - `can_send_development_input: true`
-- `can_capture_screenshots: true`
+- `screenshot_capture_status: "unverified"`
+- `can_capture_screenshots: false`
 - `blockers: []`
+
+Doctor detects screenshot routes without capturing or requesting consent. Treat unverified capture as a warning. Call `get_app_state` with `include_screenshot: true` to verify it: a successful raw capture reports `screenshot_capture_status: "verified"` and `can_capture_screenshots: true`; a failure reports `failed` and keeps the boolean false. Inspect `screenshot_error` for the full backend cause.

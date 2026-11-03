@@ -3,11 +3,23 @@ import type {
 	ToolDefinition,
 	ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createCodemodeExtension } from "@earendil-works/pi-coding-agent";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createComputerUseLinuxExtension } from "../extension/index.ts";
+import {
+	createComputerUseLinuxExtension,
+	findExecutableOnPath,
+	sanitizeExecutablePath,
+} from "../extension/index.ts";
 import { GENERATED_MCP_TOOLS } from "../extension/generated-tools.ts";
 
 type Handler = (event: any, ctx: any) => unknown;
@@ -161,6 +173,7 @@ describe("native Pi extension", () => {
 			expect(registered?.description).toContain(tool.description);
 			expect(registered?.executionMode).toBe("sequential");
 			expect(registered?.parameters).toMatchObject(tool.inputSchema);
+			expect(registered?.outputSchema).toBeDefined();
 		}
 		expect(
 			harness.tools.get("computer_use_linux_click")?.description,
@@ -264,6 +277,42 @@ describe("native Pi extension", () => {
 			{ type: "image", data: "aGVsbG8=", mimeType: "image/png" },
 		]);
 		expect(second.content).toEqual(first.content);
+		expect(first.structuredContent).toEqual({
+			text: "done",
+			images: [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }],
+			isError: false,
+		});
+		expect(second.structuredContent).toEqual(first.structuredContent);
+	});
+
+	it.each([
+		{ type: "image", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aENsAAAAASUVORK5CYII=", mimeType: "image/png" },
+		{ type: "resource", resource: { blob: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aENsAAAAASUVORK5CYII=", mimeType: "image/png" } },
+	])("preserves screenshot images through Pi's real codemode runtime: $type", async (imageBlock) => {
+		const harness = load();
+		await harness.emit("session_start");
+		FakeMcpClient.result = {
+			content: [{ type: "text", text: "screenshot" }, imageBlock],
+		};
+		createCodemodeExtension({ models: false, mode: "on", inlineBudget: 0 })(harness.pi);
+		const screenshot = harness.tools.get("computer_use_linux_screenshot")!;
+		const codemode = harness.tools.get("codemode")!;
+		const result = await codemode.execute("script", {
+			code: "const r = await tools.computer_use_linux_screenshot({}); text(r.text); image(r.images[0]);",
+		}, undefined, undefined, {
+			tools: [screenshot],
+			sessionManager: { getBranch: () => [] },
+			async executeTool(name: string, args: unknown) {
+				expect(name).toBe(screenshot.name);
+				return {
+					toolCall: { id: "script/1" },
+					isError: false,
+					result: await screenshot.execute("script/1", args, undefined, undefined, {} as never),
+				};
+			},
+		} as never);
+		expect(result.content).toContainEqual({ type: "text", text: "screenshot" });
+		expect(result.content).toContainEqual({ type: "image", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aENsAAAAASUVORK5CYII=", mimeType: "image/png" });
 	});
 
 	it("marks MCP tool-level failures as Pi tool errors", async () => {
@@ -293,6 +342,7 @@ describe("native Pi extension", () => {
 		} satisfies Partial<ToolResultEvent>);
 
 		expect(override).toEqual({ isError: true });
+		expect(result.structuredContent).toEqual({ text: "failed", images: [], isError: true });
 	});
 
 	it("bounds aggregate text results and always reports omitted blocks", async () => {
@@ -342,6 +392,12 @@ describe("native Pi extension", () => {
 		);
 
 		expect(result.content.filter((block) => block.type === "image")).toHaveLength(4);
+		const structured = result.structuredContent as {
+			text: string;
+			images: Array<{ data: string; mimeType: string }>;
+		};
+		expect(structured.images).toHaveLength(4);
+		expect(structured.text).toContain("Result truncated by the Pi extension");
 		expect(
 			result.content
 				.filter((block) => block.type === "text")
@@ -392,5 +448,149 @@ describe("native Pi extension", () => {
 			expect.stringContaining("binary not found"),
 			"warning",
 		);
+	});
+
+	it("passes only absolute PATH entries to the child process", async () => {
+		const absoluteBin = join(agentDir, "bin");
+		vi.stubEnv("COMPUTER_USE_LINUX_BIN", process.execPath);
+		vi.stubEnv(
+			"PATH",
+			["", ".", "relative-bin", absoluteBin].join(delimiter),
+		);
+		const harness = createPi();
+		createComputerUseLinuxExtension({
+			loadClientModule: () => ({
+				ComputerUseMcpClient: FakeMcpClient as never,
+			}),
+		})(harness.pi);
+		await harness.emit("session_start");
+
+		await harness.tools.get("computer_use_linux_doctor")!.execute(
+			"one",
+			{},
+			undefined,
+			undefined,
+			{} as never,
+		);
+
+		expect(FakeMcpClient.instances[0]?.options).toMatchObject({
+			binaryPath: process.execPath,
+			env: { PATH: absoluteBin },
+		});
+	});
+
+	it("uses a safe child PATH fallback when every entry is unsafe", async () => {
+		vi.stubEnv("COMPUTER_USE_LINUX_BIN", process.execPath);
+		vi.stubEnv("PATH", ["", ".", "relative-bin"].join(delimiter));
+		const harness = createPi();
+		createComputerUseLinuxExtension({
+			loadClientModule: () => ({
+				ComputerUseMcpClient: FakeMcpClient as never,
+			}),
+		})(harness.pi);
+		await harness.emit("session_start");
+
+		await harness.tools.get("computer_use_linux_doctor")!.execute(
+			"one",
+			{},
+			undefined,
+			undefined,
+			{} as never,
+		);
+
+		expect(FakeMcpClient.instances[0]?.options).toMatchObject({
+			env: {
+				PATH: ["/usr/local/bin", "/usr/bin", "/bin"].join(delimiter),
+			},
+		});
+	});
+
+	it("ignores a relative executable override", async () => {
+		const relativeOverride = relative(process.cwd(), process.execPath);
+		vi.stubEnv("COMPUTER_USE_LINUX_BIN", relativeOverride);
+		vi.stubEnv("PATH", "relative-bin");
+		const harness = createPi();
+		createComputerUseLinuxExtension({
+			loadClientModule: () => ({
+				ComputerUseMcpClient: FakeMcpClient as never,
+			}),
+		})(harness.pi);
+		await harness.emit("session_start");
+
+		await harness.tools
+			.get("computer_use_linux_doctor")!
+			.execute("one", {}, undefined, undefined, {} as never)
+			.catch(() => undefined);
+
+		expect(FakeMcpClient.instances[0]?.options.binaryPath).not.toBe(
+			relativeOverride,
+		);
+	});
+});
+
+describe("findExecutableOnPath", () => {
+	let root: string;
+	beforeEach(() => {
+		root = mkdtempSync(join(tmpdir(), "cul-path-"));
+	});
+	afterEach(() => {
+		rmSync(root, { recursive: true, force: true });
+	});
+
+	const script = (dir: string, mode: number) => {
+		mkdirSync(dir, { recursive: true });
+		const file = join(dir, "computer-use-linux");
+		writeFileSync(file, "#!/bin/sh\nexit 0\n");
+		chmodSync(file, mode);
+		return file;
+	};
+
+	it("returns the first executable in PATH order", () => {
+		const first = script(join(root, "a"), 0o755);
+		script(join(root, "b"), 0o755);
+		const path = [join(root, "a"), join(root, "b")].join(delimiter);
+		expect(findExecutableOnPath(path, "computer-use-linux")).toBe(first);
+	});
+
+	it("skips non-executable files, directories, and empty segments", () => {
+		script(join(root, "noexec"), 0o644);
+		mkdirSync(join(root, "dir", "computer-use-linux"), { recursive: true });
+		const wanted = script(join(root, "ok"), 0o755);
+		const path = [
+			"",
+			join(root, "noexec"),
+			join(root, "dir"),
+			"",
+			join(root, "ok"),
+		].join(delimiter);
+		expect(findExecutableOnPath(path, "computer-use-linux")).toBe(wanted);
+	});
+
+	it("skips relative PATH entries", () => {
+		const wanted = script(join(root, "ok"), 0o755);
+		const checked: string[] = [];
+		const path = [".", "relative-bin", join(root, "ok")].join(delimiter);
+
+		expect(
+			findExecutableOnPath(path, "computer-use-linux", (candidate) => {
+				checked.push(candidate);
+				return candidate === wanted;
+			}),
+		).toBe(wanted);
+		expect(checked).toEqual([wanted]);
+	});
+
+	it("sanitizes PATH lists to absolute entries", () => {
+		const path = ["", ".", "relative-bin", "/usr/bin", "/bin"].join(
+			delimiter,
+		);
+		expect(sanitizeExecutablePath(path)).toBe(
+			["/usr/bin", "/bin"].join(delimiter),
+		);
+	});
+
+	it("returns null when nothing on PATH matches", () => {
+		expect(findExecutableOnPath(join(root, "missing"), "computer-use-linux")).toBeNull();
+		expect(findExecutableOnPath(undefined, "computer-use-linux")).toBeNull();
 	});
 });

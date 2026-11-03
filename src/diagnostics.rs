@@ -1,6 +1,7 @@
 use crate::windowing::registry::{
     self, COSMIC_WAYLAND_BACKEND, GNOME_SHELL_EXTENSION_BACKEND, GNOME_SHELL_INTROSPECT_BACKEND,
-    HYPRLAND_BACKEND, I3_BACKEND, KWIN_BACKEND, X11_BACKEND,
+    HYPRLAND_BACKEND, I3_BACKEND, KWIN_BACKEND, LABWC_BACKEND, NIRI_BACKEND,
+    WLR_FOREIGN_TOPLEVEL_BACKEND, X11_BACKEND,
 };
 use crate::ydotool;
 use schemars::JsonSchema;
@@ -9,9 +10,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     env, fs,
     fs::OpenOptions,
-    os::unix::{fs::MetadataExt, net::UnixDatagram},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
+    sync::Mutex,
 };
 
 const DESKTOP_ENV_KEYS: &[&str] = &[
@@ -134,6 +136,7 @@ pub struct AccessibilityReport {
     pub toolkit_accessibility: Check,
     pub at_spi_enabled: Check,
     pub screen_reader_enabled: Check,
+    pub forced_toolkit_bridge: bool,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -143,6 +146,7 @@ pub struct WindowingReport {
     pub cosmic_helper: Check,
     pub kwin: Check,
     pub hyprland: Check,
+    pub niri: Check,
     pub backends: BTreeMap<String, Check>,
     pub can_list_windows: bool,
     pub can_focus_apps: bool,
@@ -161,6 +165,8 @@ pub struct InputReport {
     pub xdotool: Check,
     /// Wayland virtual-keyboard backend for layout-safe Unicode literal text.
     pub wtype: Check,
+    /// Selkies pixelflux computer-use server. Detail is the port only.
+    pub pixelflux: Check,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -171,12 +177,66 @@ pub struct ReadinessReport {
     pub can_focus_apps: bool,
     pub can_focus_windows: bool,
     pub can_send_development_input: bool,
-    /// A screenshot route was detected (GNOME Shell, an XDG Screenshot portal
-    /// that exports its Screenshot method, or the gnome-screenshot fallback).
-    /// Detection only: no test capture is taken.
+    /// A raw screenshot was successfully captured while producing this report.
+    /// Doctor only detects routes, so this remains false until capture is tested.
     pub can_capture_screenshots: bool,
+    pub screenshot_capture_status: ScreenshotCaptureStatus,
     pub recommended_next_step: String,
     pub blockers: Vec<String>,
+    /// Untested capabilities and optional remediation, without blocking setup.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenshotCaptureStatus {
+    /// No backend route was detected; no capture was attempted.
+    Unavailable,
+    /// At least one route was detected; no capture was attempted.
+    Unverified,
+    /// A raw screenshot was captured successfully for this report.
+    Verified,
+    /// The raw capture attempted for this report failed.
+    Failed,
+}
+
+const SCREENSHOT_UNAVAILABLE: &str = "No screenshot route was detected: GNOME Shell is absent, the XDG portal does not export org.freedesktop.portal.Screenshot, this is not a native X11 session, and gnome-screenshot is not installed. get_app_state and screenshot return no image; element-aware actions from the accessibility tree still work.";
+const SCREENSHOT_UNVERIFIED: &str = "Screenshot routes were detected, but capture is unverified. Doctor does not take a screenshot or check screenshot consent. GNOME Shell can reject callers, and a portal may require consent for the caller's app ID. Call screenshot or get_app_state to verify capture.";
+const SCREENSHOT_MISSING_GNOME_FALLBACK: &str = "gnome-screenshot is not installed. On GNOME it provides a fallback when Shell or portal calls are denied; install it or inspect the desktop portal logs and screenshot permissions for the actual caller.";
+const SCREENSHOT_FAILED: &str = "Screenshot capture failed for this request. Inspect screenshot_error for the full backend errors; accessibility-tree actions still work.";
+const SCREENSHOT_FAILED_NEXT_STEP: &str = "Inspect screenshot_error and the desktop portal logs for the failed capture. On GNOME, gnome-screenshot can provide a fallback when Shell or portal calls are denied.";
+const READY_NEXT_STEP: &str = "Computer Use is ready: AT-SPI tree support, window targeting, and a Linux input backend are available.";
+
+impl ReadinessReport {
+    /// Record only the raw backend capture, before crop or encoding can fail.
+    pub(crate) fn record_screenshot_result(&mut self, succeeded: bool) {
+        self.can_capture_screenshots = succeeded;
+        self.screenshot_capture_status = if succeeded {
+            ScreenshotCaptureStatus::Verified
+        } else {
+            ScreenshotCaptureStatus::Failed
+        };
+        self.warnings.retain(|warning| {
+            warning != SCREENSHOT_UNVERIFIED && warning != SCREENSHOT_MISSING_GNOME_FALLBACK
+        });
+        self.blockers
+            .retain(|blocker| blocker != SCREENSHOT_UNAVAILABLE && blocker != SCREENSHOT_FAILED);
+        if !succeeded {
+            self.blockers.push(SCREENSHOT_FAILED.to_string());
+        }
+        if self.can_build_accessibility_tree
+            && self.can_query_windows
+            && self.can_focus_windows
+            && self.can_send_development_input
+        {
+            self.recommended_next_step = if succeeded {
+                READY_NEXT_STEP
+            } else {
+                SCREENSHOT_FAILED_NEXT_STEP
+            }
+            .to_string();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -225,7 +285,7 @@ pub fn doctor_report() -> DoctorReport {
         &accessibility,
         &windowing,
         &input,
-        !screenshot_backends(&platform, &portals).is_empty(),
+        !screenshot_backends(&platform, &portals, &input).is_empty(),
     );
 
     let capabilities = capability_map_with_portal_keyboard(
@@ -277,8 +337,11 @@ fn capability_map_with_portal_keyboard(
     input: &InputReport,
 ) -> CapabilityMap {
     let mut input_backends = Vec::new();
+    if input.pixelflux.ok {
+        input_backends.push("pixelflux".to_string());
+    }
     // Absolute uinput pointer: accurate, non-blocking of coordinates; preferred.
-    if input.uinput.ok {
+    if input.uinput.ok && platform_is_wayland(platform) && !is_cosmic_wayland_platform(platform) {
         input_backends.push("abs_pointer".to_string());
     }
     let force_ydotool = env_flag_enabled_any(FORCE_YDOTOOL_KEYBOARD_ENV_KEYS);
@@ -305,17 +368,21 @@ fn capability_map_with_portal_keyboard(
     {
         input_backends.push("wtype".to_string());
     }
-    if portal_available && portal_forced_for_all_input {
+    let portal_first = portal_forced_for_all_input
+        || (is_cosmic_wayland_platform(platform)
+            && portal_pointer_available
+            && !env_flag_enabled_any(FORCE_YDOTOOL_POINTER_ENV_KEYS));
+    if portal_available && portal_first {
         input_backends.push("portal".to_string());
     }
     if input.ydotool.ok && input.ydotool_socket.ok {
         input_backends.push("ydotool".to_string());
     }
-    if portal_available && !portal_forced_for_all_input {
+    if portal_available && !portal_first {
         input_backends.push("portal".to_string());
     }
 
-    let screenshot_backends = screenshot_backends(platform, portals);
+    let screenshot_backends = screenshot_backends(platform, portals, input);
 
     let mut window_backends = Vec::new();
     let x11_available = windowing
@@ -343,15 +410,20 @@ fn capability_map_with_portal_keyboard(
     if windowing.hyprland.ok {
         window_backends.push("hyprland".to_string());
     }
-    // i3 and the generic X11/EWMH backend have no dedicated
-    // WindowingReport field; read them from the probe map so the capability
-    // list matches the registry order.
-    if windowing
-        .backends
-        .get(I3_BACKEND)
-        .is_some_and(|check| check.ok)
-    {
-        window_backends.push(I3_BACKEND.to_string());
+    if windowing.niri.ok {
+        window_backends.push(NIRI_BACKEND.to_string());
+    }
+    // i3, labwc, wlr-foreign-toplevel and the generic X11/EWMH backend have
+    // no dedicated WindowingReport field; read them from the probe map so the
+    // capability list matches the registry order.
+    for backend in [I3_BACKEND, LABWC_BACKEND, WLR_FOREIGN_TOPLEVEL_BACKEND] {
+        if windowing
+            .backends
+            .get(backend)
+            .is_some_and(|check| check.ok)
+        {
+            window_backends.push(backend.to_string());
+        }
     }
     if x11_available && !prefer_x11_over_introspect {
         window_backends.push(X11_BACKEND.to_string());
@@ -404,15 +476,25 @@ pub fn hydrate_session_bus_env() {
     }
     LAST_HYDRATE_MS.store(now_ms, Ordering::Relaxed);
 
+    static HYDRATED_ENV: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+    let mut hydrated = HYDRATED_ENV
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let current = desktop_environment();
+    if hydrated.as_ref() == Some(&current) {
+        return;
+    }
+
     hydrate_common_command_path();
     // A nested session keeps its own display. Grafting the host's keys onto
     // it would point window and input backends back at the host desktop.
-    if crate::nested_input::enabled() {
+    let systemd_discovery_succeeded = if crate::nested_input::enabled() {
         crate::nested_input::isolate_environment();
+        false
     } else {
         hydrate_desktop_env_from_process_tree();
-        hydrate_desktop_env_from_systemd_user();
-    }
+        hydrate_desktop_env_from_systemd_user()
+    };
 
     if env_var("XDG_RUNTIME_DIR").is_none() {
         if let Some(runtime) = xdg_runtime_dir() {
@@ -433,6 +515,25 @@ pub fn hydrate_session_bus_env() {
             }
         }
     }
+    let current = desktop_environment();
+    if systemd_discovery_succeeded
+        && current.contains_key("DBUS_SESSION_BUS_ADDRESS")
+        && current.contains_key("XDG_RUNTIME_DIR")
+        && current.contains_key("XDG_CURRENT_DESKTOP")
+        && current.contains_key("XDG_SESSION_TYPE")
+        && process_env_has_graphical_display(&current)
+    {
+        *hydrated = Some(current);
+    }
+}
+
+fn desktop_environment() -> HashMap<String, String> {
+    DESKTOP_ENV_KEYS
+        .iter()
+        .copied()
+        .chain(["PATH"])
+        .filter_map(|key| env_var(key).map(|value| (key.to_string(), value)))
+        .collect()
 }
 
 fn hydrate_common_command_path() {
@@ -465,18 +566,20 @@ fn hydrate_desktop_env_from_process_tree() {
     }
 }
 
-fn hydrate_desktop_env_from_systemd_user() {
-    let Ok(output) = Command::new("systemctl")
-        .args(["--user", "show-environment"])
-        .output()
+fn hydrate_desktop_env_from_systemd_user() -> bool {
+    let mut command = Command::new("systemctl");
+    command.args(["--user", "show-environment"]);
+    let Ok(output) =
+        crate::command_runner::output_blocking(&mut command, "read systemd user environment")
     else {
-        return;
+        return false;
     };
     if !output.status.success() {
-        return;
+        return false;
     }
     let env_map = parse_line_environment(&output.stdout);
     hydrate_desktop_env_from_map(&env_map);
+    true
 }
 
 fn hydrate_desktop_env_from_map(process_env: &HashMap<String, String>) {
@@ -766,17 +869,11 @@ fn x11_display_check() -> Check {
     if !crate::x11_display::is_native_x11_session() {
         return Check::fail("not a native X11 session");
     }
-    // doctor runs on a blocking thread; connect directly with the same bound
-    // the async helper uses so a wedged server cannot stall the report.
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let result = crate::x11_display::X11Display::connect().map(|display| display.describe());
-        let _ = sender.send(result);
-    });
-    match receiver.recv_timeout(crate::x11_display::X11_QUERY_TIMEOUT) {
-        Ok(Ok(detail)) => Check::ok(detail),
-        Ok(Err(error)) => Check::fail(format!("{error:#}")),
-        Err(_) => Check::fail("X server did not answer within 2s"),
+    // The transport enforces the deadline, so no detached worker remains
+    // blocked after a diagnostic timeout.
+    match crate::x11_display::X11Display::connect().map(|display| display.describe()) {
+        Ok(detail) => Check::ok(detail),
+        Err(error) => Check::fail(format!("{error:#}")),
     }
 }
 
@@ -813,8 +910,9 @@ fn accessibility_report() -> AccessibilityReport {
                 "toolkit-accessibility",
             ],
         ),
-        at_spi_enabled: atspi_status_property_check("IsEnabled"),
-        screen_reader_enabled: atspi_status_property_check("ScreenReaderEnabled"),
+        at_spi_enabled: at_spi_enabled_check(),
+        screen_reader_enabled: screen_reader_enabled_check(),
+        forced_toolkit_bridge: toolkit_bridge_forced(),
     }
 }
 
@@ -832,6 +930,7 @@ fn windowing_report(platform: &PlatformReport) -> WindowingReport {
     let cosmic_helper = backend_check(COSMIC_WAYLAND_BACKEND);
     let kwin = backend_check(KWIN_BACKEND);
     let hyprland = backend_check(HYPRLAND_BACKEND);
+    let niri = backend_check(NIRI_BACKEND);
     let backends = probes
         .iter()
         .map(|probe| (probe.id.to_string(), check_from_backend_probe(probe)))
@@ -848,11 +947,13 @@ fn windowing_report(platform: &PlatformReport) -> WindowingReport {
             "A KWin/Plasma window backend is available for list_windows, focused_window, and targeted input verification."
         } else if hyprland.ok {
             "A Hyprland window backend is available for list_windows, focused_window, and targeted input verification."
+        } else if niri.ok {
+            "A niri window backend is available for list_windows, focused_window, and targeted input verification."
         } else {
             "A window listing backend is available for list_windows, focused_window, and targeted input verification."
         }
     } else {
-        "Window listing is unavailable or denied. Computer Use can still use screenshots, AT-SPI, and global ydotool input, but targeted window input cannot be verified. On GNOME, run setup_window_targeting to install the optional GNOME Shell extension backend. On COSMIC, ensure the bundled COSMIC helper is present and can connect to the session. On KDE/Plasma, ensure KWin exposes org.kde.KWin scripting on the session bus. On Hyprland, ensure hyprctl is available in the session."
+        "Window listing is unavailable or denied. Computer Use can still use screenshots, AT-SPI, and global ydotool input, but targeted window input cannot be verified. On GNOME, run setup_window_targeting to install the optional GNOME Shell extension backend. On COSMIC, ensure the bundled COSMIC helper is present and can connect to the session. On KDE/Plasma, ensure KWin exposes org.kde.KWin scripting on the session bus. On Hyprland, ensure hyprctl is available in the session. On niri, ensure the session exposes NIRI_SOCKET so the niri IPC socket is reachable. On labwc, the session socket labwc.sock lists windows. On other wlroots compositors, zwlr_foreign_toplevel_manager_v1 lists windows."
     }
     .to_string();
 
@@ -862,6 +963,7 @@ fn windowing_report(platform: &PlatformReport) -> WindowingReport {
         cosmic_helper,
         kwin,
         hyprland,
+        niri,
         backends,
         can_list_windows,
         can_focus_apps,
@@ -878,6 +980,25 @@ fn check_from_backend_probe(probe: &registry::BackendProbe) -> Check {
     }
 }
 
+fn pixelflux_check() -> Check {
+    let Some(config) = crate::pixelflux::PixelfluxConfig::from_env() else {
+        return Check::fail("PIXELFLUX_CU is not set");
+    };
+    let port = config.port;
+    let probed = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        runtime.block_on(crate::pixelflux::probe(&config)).ok()
+    })
+    .join();
+    match probed {
+        Ok(Some(())) => Check::ok(port.to_string()),
+        _ => Check::fail(format!("{port} unreachable")),
+    }
+}
+
 fn input_report() -> InputReport {
     InputReport {
         ydotool: match ydotool::ensure_supported() {
@@ -889,6 +1010,7 @@ fn input_report() -> InputReport {
         uinput: read_write_path_check(Path::new("/dev/uinput")),
         xdotool: command_path_check("xdotool"),
         wtype: command_path_check("wtype"),
+        pixelflux: pixelflux_check(),
     }
 }
 
@@ -906,16 +1028,23 @@ fn readiness_report(
         accessibility,
         windowing,
         input,
-        !screenshot_backends(platform, portals).is_empty(),
+        !screenshot_backends(platform, portals, input).is_empty(),
     )
 }
 
 /// Screenshot routes in the order `capture_screenshot_raw` tries them. Both the
 /// capability map and readiness read this list so they cannot disagree.
-fn screenshot_backends(platform: &PlatformReport, portals: &PortalReport) -> Vec<String> {
+fn screenshot_backends(
+    platform: &PlatformReport,
+    portals: &PortalReport,
+    input: &InputReport,
+) -> Vec<String> {
     let mut backends = Vec::new();
     // grim runs first in the capture chain. It needs the binary and a Wayland
     // session. A native X11 session skips it, exactly as the capture code does.
+    if input.pixelflux.ok {
+        backends.push("pixelflux".to_string());
+    }
     if platform.grim.ok && !platform.x11_display.ok && platform.wayland_display.is_some() {
         backends.push("grim".to_string());
     }
@@ -941,9 +1070,10 @@ fn readiness_report_with_portal_keyboard(
     accessibility: &AccessibilityReport,
     windowing: &WindowingReport,
     input: &InputReport,
-    can_capture_screenshots: bool,
+    screenshot_routes_detected: bool,
 ) -> ReadinessReport {
     let mut blockers = Vec::new();
+    let mut warnings = Vec::new();
     let can_build_accessibility_tree = can_build_accessibility_tree(accessibility);
     let can_query_windows = windowing.can_list_windows;
     let can_focus_apps = windowing.can_focus_apps;
@@ -951,11 +1081,10 @@ fn readiness_report_with_portal_keyboard(
     let can_send_development_input =
         can_send_development_input(platform, remote_desktop_keyboard, input);
 
-    if !can_build_accessibility_tree {
-        blockers.push(
-            "AT-SPI accessibility is disabled; enable org.a11y.Status IsEnabled or org.gnome.desktop.interface toolkit-accessibility for tree extraction."
-                .to_string(),
-        );
+    if let Some(blocker) =
+        atspi_disabled_blocker(accessibility, accessibility.forced_toolkit_bridge)
+    {
+        blockers.push(blocker);
     }
 
     if !can_query_windows {
@@ -981,11 +1110,13 @@ fn readiness_report_with_portal_keyboard(
         );
     }
 
-    if !can_capture_screenshots {
-        blockers.push(
-            "No screenshot route was detected: GNOME Shell is absent, the XDG portal does not export org.freedesktop.portal.Screenshot, this is not a native X11 session, and gnome-screenshot is not installed. get_app_state and screenshot return no image; element-aware actions from the accessibility tree still work."
-                .to_string(),
-        );
+    if screenshot_routes_detected {
+        warnings.push(SCREENSHOT_UNVERIFIED.to_string());
+        if platform.gnome_shell_version.ok && !platform.gnome_screenshot.ok {
+            warnings.push(SCREENSHOT_MISSING_GNOME_FALLBACK.to_string());
+        }
+    } else {
+        blockers.push(SCREENSHOT_UNAVAILABLE.to_string());
     }
 
     let recommended_next_step = if !can_build_accessibility_tree {
@@ -1005,11 +1136,11 @@ fn readiness_report_with_portal_keyboard(
     } else if !can_send_development_input {
         "Enable a keyboard-capable input backend: enable the XDG RemoteDesktop portal or install wtype on compatible Wayland compositors, install xdotool for X11, or start ydotoold with a socket accessible to this desktop user."
             .to_string()
-    } else if !can_capture_screenshots {
+    } else if !screenshot_routes_detected {
         "Enable a screenshot route: install an XDG desktop portal backend that implements Screenshot for this desktop, or install gnome-screenshot. Accessibility-tree actions work meanwhile."
             .to_string()
     } else {
-        "Computer Use is ready: AT-SPI tree support, window targeting, and a Linux input backend are available."
+        "AT-SPI tree support, window targeting, and a Linux input backend are available. Call screenshot or get_app_state to verify screenshot capture."
             .to_string()
     };
 
@@ -1020,9 +1151,15 @@ fn readiness_report_with_portal_keyboard(
         can_focus_apps,
         can_focus_windows,
         can_send_development_input,
-        can_capture_screenshots,
+        can_capture_screenshots: false,
+        screenshot_capture_status: if screenshot_routes_detected {
+            ScreenshotCaptureStatus::Unverified
+        } else {
+            ScreenshotCaptureStatus::Unavailable
+        },
         recommended_next_step,
         blockers,
+        warnings,
     }
 }
 
@@ -1033,7 +1170,8 @@ fn can_send_development_input(
 ) -> bool {
     let force_ydotool = env_flag_enabled_any(FORCE_YDOTOOL_KEYBOARD_ENV_KEYS);
     let force_xdotool = env_flag_enabled_any(FORCE_XDOTOOL_KEYBOARD_ENV_KEYS);
-    portal_keyboard_input_available(platform, remote_desktop_keyboard)
+    input.pixelflux.ok
+        || portal_keyboard_input_available(platform, remote_desktop_keyboard)
         || platform_is_wayland(platform)
             && wtype_compatible_wayland_desktop(platform.xdg_current_desktop.as_deref())
             && input.wtype.ok
@@ -1061,10 +1199,57 @@ fn is_cosmic_wayland_platform(platform: &PlatformReport) -> bool {
         && platform.xdg_session_type.as_deref() == Some("wayland")
 }
 
+pub(crate) fn can_build_accessibility_tree_now() -> bool {
+    hydrate_session_bus_env();
+    let accessibility = accessibility_report();
+    can_build_accessibility_tree(&accessibility)
+}
+
 fn can_build_accessibility_tree(accessibility: &AccessibilityReport) -> bool {
+    accessibility_tree_ready(accessibility, accessibility.forced_toolkit_bridge)
+}
+
+fn accessibility_tree_ready(accessibility: &AccessibilityReport, forced_bridge: bool) -> bool {
     accessibility.at_spi_bus.ok
-        && (check_detail_contains_true(&accessibility.at_spi_enabled)
+        && (forced_bridge
+            || check_detail_contains_true(&accessibility.at_spi_enabled)
             || check_detail_contains_true(&accessibility.toolkit_accessibility))
+}
+
+fn atspi_disabled_blocker(
+    accessibility: &AccessibilityReport,
+    forced_bridge: bool,
+) -> Option<String> {
+    if accessibility_tree_ready(accessibility, forced_bridge) {
+        None
+    } else {
+        Some(
+            "AT-SPI accessibility is disabled; enable org.a11y.Status IsEnabled or org.gnome.desktop.interface toolkit-accessibility for tree extraction."
+                .to_string(),
+        )
+    }
+}
+
+fn toolkit_bridge_forced() -> bool {
+    if toolkit_bridge_forced_by_env(env_var) {
+        return true;
+    }
+    let compositor = compositor_environ();
+    toolkit_bridge_forced_by_env(|key| {
+        env_var(key).or_else(|| compositor.as_ref().and_then(|vars| vars.get(key).cloned()))
+    })
+}
+
+fn toolkit_bridge_forced_by_env(vars: impl Fn(&str) -> Option<String>) -> bool {
+    vars("QT_LINUX_ACCESSIBILITY_ALWAYS_ON").is_some_and(|value| value == "1")
+        || vars("GTK_MODULES").is_some_and(|value| value.contains("atk-bridge"))
+}
+
+fn compositor_environ() -> Option<HashMap<String, String>> {
+    // Read only the process proven to own the selected Wayland connection.
+    // Another desktop or nested compositor must not enable this session's tree.
+    let pid = crate::windowing::wayland_session::compositor_pid()?;
+    read_process_environ(pid)
 }
 
 fn check_detail_contains_true(check: &Check) -> bool {
@@ -1095,32 +1280,11 @@ fn dbus_session_address() -> Option<String> {
         })
 }
 
-fn ydotool_socket_candidates() -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(value) = env_var("YDOTOOL_SOCKET") {
-        candidates.push(PathBuf::from(value));
-    }
-
-    if let Some(runtime_socket) = xdg_runtime_dir().map(|runtime| runtime.join(".ydotool_socket")) {
-        candidates.push(runtime_socket);
-    }
-    candidates.push(PathBuf::from("/tmp/.ydotool_socket"));
-    candidates
-}
-
 fn ydotool_socket_check() -> Check {
-    let mut checked = Vec::new();
-    for candidate in ydotool_socket_candidates() {
-        match socket_connect_result(&candidate) {
-            Ok(()) => return Check::ok(format!("connectable: {}", candidate.display())),
-            Err(detail) => checked.push(detail),
-        }
+    match ydotool::connectable_socket_path() {
+        Ok(path) => Check::ok(format!("connectable: {}", path.display())),
+        Err(detail) => Check::fail(format!("no trusted connectable ydotool socket ({detail})")),
     }
-
-    Check::fail(format!(
-        "no connectable ydotool socket ({})",
-        checked.join("; ")
-    ))
 }
 
 fn user_id() -> Option<String> {
@@ -1195,12 +1359,13 @@ fn socket_connect_check(path: &Path) -> Check {
     }
 }
 
+#[cfg(test)]
 fn socket_connect_result(path: &Path) -> std::result::Result<(), String> {
     if !path.exists() {
         return Err(format!("missing: {}", path.display()));
     }
 
-    UnixDatagram::unbound()
+    std::os::unix::net::UnixDatagram::unbound()
         .and_then(|socket| socket.connect(path))
         .map_err(|error| format!("{}: datagram: {error}", path.display()))
 }
@@ -1500,6 +1665,41 @@ fn atspi_status_property_check(property: &str) -> Check {
     )
 }
 
+// check_detail_contains_true reads this detail, so keep "true" in it.
+fn at_spi_enabled_check() -> Check {
+    describe_bool(
+        atspi_status_property_check("IsEnabled"),
+        "AT-SPI IsEnabled is true",
+        "AT-SPI IsEnabled is false",
+    )
+}
+
+// at-spi2-core 2.62 removed ScreenReaderEnabled; it mirrored this key.
+fn screen_reader_enabled_check() -> Check {
+    let mut check = atspi_status_property_check("ScreenReaderEnabled");
+    if !check.ok {
+        check = command_check_with_session_bus(
+            "gsettings",
+            &[
+                "get",
+                "org.gnome.desktop.a11y.applications",
+                "screen-reader-enabled",
+            ],
+        );
+    }
+    describe_bool(check, "Screen reader is on", "Screen reader is off")
+}
+
+// Replaces raw busctl, gdbus or gsettings boolean output with text.
+fn describe_bool(check: Check, on: &str, off: &str) -> Check {
+    let detail = check.detail.to_ascii_lowercase();
+    match (check.ok, detail.contains("true"), detail.contains("false")) {
+        (true, true, false) => Check::ok(on),
+        (true, false, true) => Check::ok(off),
+        _ => check,
+    }
+}
+
 fn gdbus_call_check(destination: &str, object_path: &str, method: &str, args: &[&str]) -> Check {
     let mut command_args = vec![
         "call",
@@ -1536,7 +1736,10 @@ fn run_command(command: &str, args: &[&str], with_session_bus: bool) -> Check {
         }
     }
 
-    match cmd.output() {
+    // Introspection can block while a portal retrieves backend properties.
+    // Bound every probe and reap its process group instead of stalling doctor
+    // and every get_app_state request waiting for that diagnostic.
+    match crate::command_runner::output_blocking(&mut cmd, &format!("run diagnostic {command}")) {
         Ok(output) if output.status.success() => {
             let detail = String::from_utf8_lossy(&output.stdout).trim().to_string();
             Check::ok(if detail.is_empty() {
@@ -1555,13 +1758,95 @@ fn run_command(command: &str, args: &[&str], with_session_bus: bool) -> Check {
                 detail
             })
         }
-        Err(error) => Check::fail(error.to_string()),
+        Err(error) => Check::fail(format!("{error:#}")),
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A complete report for tests outside this module. With accessibility
+    /// disabled, get_app_state skips the tree and touches no desktop service.
+    pub(crate) fn doctor_report_fixture(
+        accessibility_enabled: bool,
+        windows_available: bool,
+    ) -> DoctorReport {
+        let platform = platform_report();
+        let portals = portal_report(Check::fail("missing"));
+        let accessibility = accessibility_report(
+            Check::ok("bus"),
+            Check::ok(accessibility_enabled.to_string()),
+        );
+        let windowing = windowing_report(windows_available, windows_available);
+        let input = input_report(true);
+        DoctorReport {
+            readiness: readiness_report(&platform, &portals, &accessibility, &windowing, &input),
+            capabilities: capability_map(&platform, &portals, &accessibility, &windowing, &input),
+            platform,
+            portals,
+            accessibility,
+            windowing,
+            input,
+        }
+    }
+
+    #[test]
+    fn describe_bool_reads_busctl_gdbus_and_gsettings_output() {
+        for (raw, expected) in [("b true", "on"), ("(<false>,)", "off"), ("false", "off")] {
+            assert_eq!(describe_bool(Check::ok(raw), "on", "off").detail, expected);
+        }
+        let failed = describe_bool(Check::fail("no such property"), "on", "off");
+        assert!(!failed.ok);
+        assert_eq!(failed.detail, "no such property");
+    }
+
+    #[test]
+    fn diagnostic_command_timeout_reaps_the_hung_process() {
+        use std::time::{Duration, Instant};
+
+        let pid_path = std::env::temp_dir().join(format!(
+            "cul-diagnostic-timeout-{}-{}.pid",
+            std::process::id(),
+            getrandom::u64().unwrap()
+        ));
+        let started = Instant::now();
+        let result = run_command(
+            "/bin/sh",
+            &[
+                "-c",
+                "printf '%s' \"$$\" > \"$1\"; exec /bin/sleep 60",
+                "diagnostic-timeout-test",
+                pid_path.to_str().unwrap(),
+            ],
+            false,
+        );
+        let elapsed = started.elapsed();
+        let pid = fs::read_to_string(&pid_path);
+        let _ = fs::remove_file(&pid_path);
+        let pid: u32 = pid.expect("fixture must record its pid").parse().unwrap();
+
+        assert!(!result.ok, "hung diagnostic must fail");
+        assert!(result.detail.contains("timed out after 2000 ms"));
+        assert!(elapsed < Duration::from_secs(4), "took {elapsed:?}");
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "diagnostic child must be killed and reaped before returning"
+        );
+    }
+
+    #[test]
+    fn diagnostic_spawn_failure_keeps_the_os_cause() {
+        let path = std::env::temp_dir().join(format!(
+            "cul-missing-diagnostic-{}-{}",
+            std::process::id(),
+            getrandom::u64().unwrap()
+        ));
+        let result = run_command(path.to_str().unwrap(), &[], false);
+        assert!(!result.ok);
+        assert!(result.detail.contains("failed to run diagnostic"));
+        assert!(result.detail.contains("os error 2"));
+    }
 
     #[test]
     fn setup_repairs_saved_key_even_when_runtime_is_ready() {
@@ -1652,7 +1937,26 @@ mod tests {
             toolkit_accessibility,
             at_spi_enabled: Check::fail("(<false>,)"),
             screen_reader_enabled: Check::fail("(<false>,)"),
+            forced_toolkit_bridge: false,
         }
+    }
+    #[test]
+    fn bus_reachable_and_forced_bridge_is_enabled() {
+        let enabled = accessibility_report(Check::ok("bus"), Check::fail("false"));
+        assert!(accessibility_tree_ready(&enabled, true));
+        assert!(atspi_disabled_blocker(&enabled, true).is_none());
+        let down = accessibility_report(Check::fail("no bus"), Check::fail("false"));
+        assert!(!accessibility_tree_ready(&down, true));
+        assert!(
+            atspi_disabled_blocker(&down, true).is_some_and(|blocker| blocker.contains("disabled"))
+        );
+        assert!(toolkit_bridge_forced_by_env(|key| {
+            (key == "QT_LINUX_ACCESSIBILITY_ALWAYS_ON").then(|| "1".to_string())
+        }));
+        assert!(toolkit_bridge_forced_by_env(|key| {
+            (key == "GTK_MODULES").then(|| "gail:atk-bridge".to_string())
+        }));
+        assert!(!toolkit_bridge_forced_by_env(|_| None));
     }
 
     fn windowing_report(can_list_windows: bool, can_focus_windows: bool) -> WindowingReport {
@@ -1670,6 +1974,7 @@ mod tests {
             cosmic_helper: Check::fail("missing"),
             kwin: Check::fail("not a KWin session"),
             hyprland: Check::fail("not a Hyprland session"),
+            niri: Check::fail("not a niri session"),
             backends: BTreeMap::new(),
             can_list_windows,
             can_focus_apps: true,
@@ -1700,6 +2005,7 @@ mod tests {
             uinput,
             xdotool: Check::fail("missing xdotool"),
             wtype: Check::fail("missing wtype"),
+            pixelflux: Check::fail("PIXELFLUX_CU is not set"),
         }
     }
 
@@ -1826,6 +2132,7 @@ mod tests {
             uinput: Check::fail("missing"),
             xdotool: Check::ok("xdotool"),
             wtype: Check::fail("missing wtype"),
+            pixelflux: Check::fail("PIXELFLUX_CU is not set"),
         };
 
         let capabilities = capability_map(
@@ -1838,6 +2145,18 @@ mod tests {
 
         assert_eq!(capabilities.input, ["xdotool", "ydotool"]);
         assert_eq!(capabilities.preferred.input.as_deref(), Some("xdotool"));
+    }
+
+    #[test]
+    fn pixelflux_only_desktop_is_input_ready() {
+        let platform = platform_report();
+        let mut input = input_report(false);
+        input.pixelflux = Check::ok("loopback port 8080");
+        assert!(can_send_development_input(
+            &platform,
+            &Check::fail("missing portal"),
+            &input,
+        ));
     }
 
     #[test]
@@ -1910,6 +2229,24 @@ mod tests {
     }
 
     #[test]
+    fn writable_uinput_advertises_abs_pointer_first() {
+        let platform = platform_report();
+        let portals = portal_report(Check::fail("missing"));
+        let accessibility = accessibility_report(Check::ok("bus"), Check::ok("true"));
+        let windowing = windowing_report(true, true);
+        let input = input_report_parts(
+            Check::ok("ydotool"),
+            Check::ok("ydotoold"),
+            Check::ok("connectable"),
+            Check::ok("read/write: /dev/uinput"),
+        );
+
+        let capabilities = capability_map(&platform, &portals, &accessibility, &windowing, &input);
+
+        assert_eq!(capabilities.input, ["abs_pointer", "ydotool"]);
+    }
+
+    #[test]
     fn portal_force_order_requires_both_input_modalities() {
         assert!(force_portal_for_all_input(true, true, false, false));
         assert!(!force_portal_for_all_input(true, false, false, false));
@@ -1937,6 +2274,31 @@ mod tests {
             "NAME TYPE SIGNATURE RESULT/VALUE FLAGS\n\
              .SelectSources method oa{sv} o -",
         )
+    }
+
+    #[test]
+    fn cosmic_prefers_per_monitor_portal_over_uinput_and_ydotool() {
+        let mut platform = platform_report();
+        platform.xdg_session_type = Some("wayland".to_string());
+        platform.xdg_current_desktop = Some("COSMIC".to_string());
+        let input = input_report_parts(
+            Check::ok("ydotool"),
+            Check::ok("socket"),
+            Check::ok("socket"),
+            Check::ok("uinput"),
+        );
+        let capabilities = capability_map(
+            &platform,
+            &portal_report(Check::ok("portal")),
+            &accessibility_report(Check::ok("bus"), Check::ok("true")),
+            &windowing_report(true, true),
+            &input,
+        );
+        assert_eq!(capabilities.preferred.input.as_deref(), Some("portal"));
+        assert!(!capabilities
+            .input
+            .iter()
+            .any(|backend| backend == "abs_pointer"));
     }
 
     #[test]
@@ -2137,6 +2499,7 @@ mod tests {
             uinput: Check::fail("missing"),
             xdotool: Check::ok("xdotool"),
             wtype: Check::fail("missing wtype"),
+            pixelflux: Check::fail("PIXELFLUX_CU is not set"),
         };
 
         let capabilities = capability_map(
@@ -2190,13 +2553,16 @@ mod tests {
         let windowing = windowing_report(true, false);
         let input = input_report(true);
 
-        let readiness = readiness_report(
+        let mut readiness = readiness_report(
             &platform,
             &portal_report(Check::fail("missing")),
             &accessibility,
             &windowing,
             &input,
         );
+
+        readiness.record_screenshot_result(true);
+        assert!(readiness.can_capture_screenshots);
 
         assert!(readiness.can_query_windows);
         assert!(!readiness.can_focus_windows);
@@ -2274,6 +2640,11 @@ mod tests {
         let readiness = readiness_report(&platform, &portals, &accessibility, &windowing, &input);
 
         assert!(!readiness.can_capture_screenshots);
+        assert_eq!(
+            readiness.screenshot_capture_status,
+            ScreenshotCaptureStatus::Unavailable
+        );
+        assert!(readiness.warnings.is_empty());
         assert!(readiness
             .blockers
             .iter()
@@ -2337,11 +2708,16 @@ mod tests {
 
         assert_eq!(capabilities.screenshot, ["x11", "gnome_screenshot"]);
         assert_eq!(capabilities.preferred.screenshot.as_deref(), Some("x11"));
-        assert!(readiness.can_capture_screenshots);
+        assert!(!readiness.can_capture_screenshots);
+        assert_eq!(
+            readiness.screenshot_capture_status,
+            ScreenshotCaptureStatus::Unverified
+        );
+        assert!(readiness.blockers.is_empty());
     }
 
     #[test]
-    fn readiness_and_capabilities_share_the_screenshot_route_list() {
+    fn screenshot_route_detection_is_not_capture_verification() {
         let mut platform = platform_report();
         platform.gnome_shell_version = Check::fail("missing");
         platform.gnome_screenshot = Check::fail("missing");
@@ -2351,11 +2727,37 @@ mod tests {
         let windowing = windowing_report(true, true);
         let input = input_report(true);
 
-        let readiness = readiness_report(&platform, &portals, &accessibility, &windowing, &input);
+        let mut readiness =
+            readiness_report(&platform, &portals, &accessibility, &windowing, &input);
         let capabilities = capability_map(&platform, &portals, &accessibility, &windowing, &input);
 
-        assert!(readiness.can_capture_screenshots);
+        assert!(!readiness.can_capture_screenshots);
+        assert_eq!(
+            readiness.screenshot_capture_status,
+            ScreenshotCaptureStatus::Unverified
+        );
+        assert_eq!(readiness.warnings, [SCREENSHOT_UNVERIFIED]);
+        assert!(readiness.blockers.is_empty());
         assert_eq!(capabilities.screenshot, ["portal"]);
+
+        readiness.record_screenshot_result(false);
+        assert!(!readiness.can_capture_screenshots);
+        assert_eq!(
+            readiness.screenshot_capture_status,
+            ScreenshotCaptureStatus::Failed
+        );
+        assert_eq!(readiness.blockers, [SCREENSHOT_FAILED]);
+        assert!(readiness.warnings.is_empty());
+        assert_eq!(readiness.recommended_next_step, SCREENSHOT_FAILED_NEXT_STEP);
+
+        readiness.record_screenshot_result(true);
+        assert!(readiness.can_capture_screenshots);
+        assert_eq!(
+            readiness.screenshot_capture_status,
+            ScreenshotCaptureStatus::Verified
+        );
+        assert!(readiness.blockers.is_empty());
+        assert_eq!(readiness.recommended_next_step, READY_NEXT_STEP);
     }
 
     #[test]

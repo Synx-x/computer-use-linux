@@ -1,7 +1,7 @@
 {
   "name": "@agent-sh/computer-use-linux",
   "version": "0.8.2",
-  "description": "Linux desktop-control MCP server: AT-SPI accessibility trees, Wayland/X11 input, screenshots, and compositor window targeting.",
+  "description": "Native Linux desktop control for AI agents (MCP server, Pi tools, and CLI), with agent desktops, semantic accessibility, screenshots, compositor window targeting, and Wayland/X11 input.",
   "license": "MIT",
   "type": "commonjs",
   "homepage": "https://github.com/agent-sh/computer-use-linux#readme",
@@ -18,6 +18,7 @@
     "linux",
     "wayland",
     "accessibility",
+    "claude-code",
     "hermes-agent",
     "codex",
     "pi-package"

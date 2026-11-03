@@ -18,10 +18,11 @@ import {
 	constants,
 	existsSync,
 	readFileSync,
+	statSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import { Type, type TSchema } from "typebox";
 import {
 	GENERATED_MCP_TOOLS,
@@ -42,10 +43,12 @@ const DEFAULT_TOOLS = [
 	"list_windows",
 	"focused_window",
 	"get_app_state",
+	"get_tree_page",
 ] as const;
 const MAX_RESULT_TEXT_CHARS = 200_000;
 const MAX_RESULT_IMAGE_BYTES = 2 * 1024 * 1024;
 const MAX_RESULT_IMAGES = 4;
+const SAFE_CHILD_PATH = ["/usr/local/bin", "/usr/bin", "/bin"].join(delimiter);
 const TRUNCATION_NOTICE =
 	"[Result truncated by the Pi extension. Request a smaller/bounded result.]";
 const SHELL_ENABLED = process.env.COMPUTER_USE_LINUX_ENABLE_SHELL === "1";
@@ -111,6 +114,7 @@ const TOOL_ALIASES: Record<string, string[]> = {
 	drag: ["mouse drag"],
 	focused_window: ["active window", "focus"],
 	get_app_state: ["accessibility", "observe", "snapshot", "screen state"],
+	get_tree_page: ["tree page", "more nodes", "spilled tree"],
 	list_apps: ["applications", "processes"],
 	list_windows: ["windows", "titles"],
 	move_window: ["position window"],
@@ -154,11 +158,37 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function executable(path: string): boolean {
 	try {
+		// A directory on PATH also passes X_OK; only a regular file can be spawned.
+		if (!statSync(path).isFile()) return false;
 		accessSync(path, constants.X_OK);
 		return true;
 	} catch {
 		return false;
 	}
+}
+
+export function sanitizeExecutablePath(pathValue: string | undefined): string {
+	return (pathValue ?? "")
+		.split(delimiter)
+		.filter((dir) => dir.length > 0 && isAbsolute(dir))
+		.join(delimiter);
+}
+
+/**
+ * First executable `name` in a PATH-style list, or `null`. Empty and relative
+ * segments are skipped rather than read relative to the current directory.
+ */
+export function findExecutableOnPath(
+	pathValue: string | undefined,
+	name: string,
+	isExecutable: (path: string) => boolean = executable,
+): string | null {
+	for (const dir of sanitizeExecutablePath(pathValue).split(delimiter)) {
+		if (!dir) continue;
+		const candidate = join(dir, name);
+		if (isExecutable(candidate)) return candidate;
+	}
+	return null;
 }
 
 function runtimeEnvironment(): Record<string, string> {
@@ -198,6 +228,10 @@ function runtimeEnvironment(): Record<string, string> {
 		"NIX_LD_LIBRARY_PATH",
 		"RUST_LOG",
 		"COMPUTER_USE_LINUX_COSMIC_HELPER",
+		"COMPUTER_USE_LINUX_AGENT_NAME",
+		"COMPUTER_USE_LINUX_INDICATOR",
+		"COMPUTER_USE_LINUX_INDICATOR_BIN",
+		"COMPUTER_USE_LINUX_INDICATOR_HIDE_TEXT",
 		"COMPUTER_USE_LINUX_ENABLE_SHELL",
 		"COMPUTER_USE_LINUX_FORCE_PORTAL_KEYBOARD",
 		"COMPUTER_USE_LINUX_FORCE_PORTAL_POINTER",
@@ -208,19 +242,24 @@ function runtimeEnvironment(): Record<string, string> {
 		"COMPUTER_USE_LINUX_SCREENSHOT_BACKEND",
 		"CU_DISABLE_ABS_POINTER",
 	]);
-	return Object.fromEntries(
+	const env = Object.fromEntries(
 		Object.entries(process.env).filter(
 			(entry): entry is [string, string] =>
 				typeof entry[1] === "string" &&
 				(allowed.has(entry[0]) || entry[0].startsWith("LC_")),
 		),
 	);
+	const sanitizedPath = sanitizeExecutablePath(env.PATH);
+	env.PATH = sanitizedPath || SAFE_CHILD_PATH;
+	return env;
 }
 
 function defaultFindBinary(): BinaryLaunch | null {
 	const env = runtimeEnvironment();
 	const override = process.env.COMPUTER_USE_LINUX_BIN?.trim();
-	if (override && executable(override)) {
+	// Relative overrides would be resolved from Pi's potentially untrusted
+	// project directory. Ignore them and continue with bundled/global discovery.
+	if (override && isAbsolute(override) && executable(override)) {
 		return { binaryPath: override, env };
 	}
 
@@ -244,7 +283,27 @@ function defaultFindBinary(): BinaryLaunch | null {
 		if (!env.COMPUTER_USE_LINUX_COSMIC_HELPER && executable(cosmicHelper)) {
 			env.COMPUTER_USE_LINUX_COSMIC_HELPER = cosmicHelper;
 		}
+		const indicator = join(
+			__dirname,
+			"..",
+			"..",
+			"npm",
+			"bin",
+			"computer-use-linux-indicator",
+		);
+		if (!env.COMPUTER_USE_LINUX_INDICATOR_BIN && executable(indicator)) {
+			env.COMPUTER_USE_LINUX_INDICATOR_BIN = indicator;
+		}
 		return { binaryPath: bundledBinary, env };
+	}
+
+	// A temporary extension (`pi -e npm:@agent-sh/computer-use-linux`) is staged
+	// without the postinstall-downloaded platform binary, so fall back to a
+	// global npm or cargo install. The MCP client still checks the server
+	// version and tool catalog, so a mismatched install fails with that reason.
+	const onPath = findExecutableOnPath(process.env.PATH, "computer-use-linux");
+	if (onPath) {
+		return { binaryPath: onPath, env };
 	}
 
 	return null;
@@ -426,6 +485,46 @@ function convertMcpResult(result: McpCallToolResult): PiContent[] {
 	return converted;
 }
 
+/**
+ * Machine-readable result for codemode scripts.
+ *
+ * Pi's codemode sandbox only passes `structuredContent` to nested calls from
+ * tools that declare `outputSchema`; otherwise scripts receive text only and
+ * image blocks are dropped. Mirror the `read` tool pattern so screenshots and
+ * other image results stay reachable via `image()`.
+ */
+const NativeToolOutputSchema = Type.Object({
+	text: Type.String({
+		description: "Joined text blocks of the converted MCP result.",
+	}),
+	images: Type.Array(
+		Type.Object({
+			type: Type.Literal("image"),
+			data: Type.String({ description: "Base64 image data." }),
+			mimeType: Type.String({ description: "Image MIME type." }),
+		}),
+		{ description: "Image blocks of the converted MCP result." },
+	),
+	isError: Type.Boolean({ description: "Whether the MCP tool reported a failure." }),
+});
+
+function toNativeToolStructuredContent(content: PiContent[], isError: boolean): {
+	text: string;
+	images: Array<{ type: "image"; data: string; mimeType: string }>;
+	isError: boolean;
+} {
+	const texts: string[] = [];
+	const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
+	for (const block of content) {
+		if (block.type === "text") {
+			texts.push(block.text);
+		} else if (block.type === "image") {
+			images.push({ type: "image", data: block.data, mimeType: block.mimeType });
+		}
+	}
+	return { text: texts.join("\n"), images, isError };
+}
+
 function legacyConfigPath(): string {
 	const agentDir =
 		process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
@@ -504,7 +603,7 @@ export function createComputerUseLinuxExtension(
 			if (!resolved) {
 				throw new Error(
 					"computer-use-linux binary was not found. Reinstall " +
-						`${PACKAGE_NAME} or set COMPUTER_USE_LINUX_BIN.`,
+						`${PACKAGE_NAME}, install computer-use-linux on PATH, or set COMPUTER_USE_LINUX_BIN.`,
 				);
 			}
 			const { ComputerUseMcpClient } = loadClientModule();
@@ -528,6 +627,7 @@ export function createComputerUseLinuxExtension(
 				label: `Computer Use: ${tool.name}`,
 				description: nativeToolDescription(tool),
 				parameters: toolParameters(tool.inputSchema),
+				outputSchema: NativeToolOutputSchema,
 				executionMode: "sequential",
 				async execute(_toolCallId, params, signal) {
 					const result = await getClient().callTool(
@@ -535,13 +635,15 @@ export function createComputerUseLinuxExtension(
 						params as Record<string, unknown>,
 						signal,
 					);
+					const content = convertMcpResult(result);
 					return {
-						content: convertMcpResult(result),
+						content,
 						details: {
 							computerUseLinux: true,
 							mcpIsError: result.isError === true,
 							tool: tool.name,
 						},
+						structuredContent: toNativeToolStructuredContent(content, result.isError === true),
 					};
 				},
 			});
@@ -622,7 +724,7 @@ export function createComputerUseLinuxExtension(
 
 			if (!resolveLaunch() && ctx.hasUI) {
 				ctx.ui.notify(
-					`${PACKAGE_NAME}: binary not found; reinstall the package or set COMPUTER_USE_LINUX_BIN.`,
+					`${PACKAGE_NAME}: binary not found; reinstall the package, install computer-use-linux on PATH, or set COMPUTER_USE_LINUX_BIN.`,
 					"warning",
 				);
 			}
