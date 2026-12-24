@@ -1718,6 +1718,22 @@ impl ComputerUseLinux {
                         "AT-SPI coordinate clicks require a KWin Wayland window backend; the focused window uses a different backend",
                         received,
                     );
+                } else if element_bounds_unsafe_as_screen_point(
+                    std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+                ) {
+                    // Native Wayland apps report AT-SPI bounds relative to their window or a
+                    // parent widget, not the screen. Clicking that "centre" as a screen point
+                    // lands wherever that offset happens to be, often in another window.
+                    return Json(ActionOutput {
+                        ok: false,
+                        implemented: true,
+                        action: "click".to_string(),
+                        message: format!(
+                            "Element {} has no AT-SPI action, and on this Wayland compositor its bounds are window-relative, so a coordinate click could land in another window. Click its position from a screenshot instead (x/y, or relative=true with window_id).",
+                            node.index
+                        ),
+                        received,
+                    });
                 } else {
                     (center.0, center.1, None)
                 }
@@ -10003,6 +10019,13 @@ fn window_backend<'a>(windows: impl Iterator<Item = &'a WindowInfo>) -> String {
         .unwrap_or_else(|| UNAVAILABLE_BACKEND.to_string())
 }
 
+/// Whether an action-less element's AT-SPI bounds centre must not be clicked as a
+/// screen point. Off KWin (handled by its own mapping), native Wayland clients
+/// report bounds relative to their window, never in screen space.
+fn element_bounds_unsafe_as_screen_point(session_type: Option<&str>) -> bool {
+    session_type.is_some_and(|session| session.eq_ignore_ascii_case("wayland"))
+}
+
 fn absolute_mousemove_args(x: i32, y: i32) -> Vec<String> {
     vec![
         "mousemove".to_string(),
@@ -11520,6 +11543,14 @@ fn looks_like_desktop_app(name: &str, command: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn element_bounds_are_never_screen_points_on_wayland() {
+        assert!(super::element_bounds_unsafe_as_screen_point(Some("wayland")));
+        assert!(super::element_bounds_unsafe_as_screen_point(Some("Wayland")));
+        assert!(!super::element_bounds_unsafe_as_screen_point(Some("x11")));
+        assert!(!super::element_bounds_unsafe_as_screen_point(None));
+    }
+
     use super::*;
     use crate::atspi_tree::{AccessibilityAction, Bounds};
     use crate::windows::{WindowBounds, GNOME_SHELL_EXTENSION_BACKEND, NIRI_BACKEND};
