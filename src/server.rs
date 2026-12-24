@@ -203,6 +203,8 @@ pub struct ComputerUseLinux {
     /// it.
     diagnostics: Arc<DiagnosticsCache<DoctorReport>>,
     accessibility_check: AccessibilityCheck,
+    /// Keys and buttons held by `input_down`, released by deadline or `input_up`.
+    holds: Arc<crate::hold::HoldRegistry>,
 }
 
 /// A numbered target a look returned. An AT-SPI mark is pressed through its
@@ -3299,6 +3301,151 @@ impl ComputerUseLinux {
     }
 
     #[tool(
+        name = "input_down",
+        description = "Press and hold one key or pointer button, for drag-free holds such as Shift-click or a long press. Give exactly one of key (a single key or modifier in press_key grammar, no '+' chords) or button (left, right, middle). The hold always ends: by input_up, by release_all, or at hold_ms (default and maximum 1000 ms). A detached watchdog process sends the release at the deadline even if this server is killed. Holding the same input again restarts its deadline.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn input_down(&self, Parameters(params): Parameters<HoldParams>) -> Json<HoldOutput> {
+        let input = match params.hold_input() {
+            Ok(input) => input,
+            Err(message) => return Json(HoldOutput::failed("input_down", message, &self.holds)),
+        };
+        let hold_ms = crate::hold::clamp_hold_ms(params.hold_ms);
+        let support = match ydotool::ensure_supported_async().await {
+            Ok(support) => support,
+            Err(message) => return Json(HoldOutput::failed("input_down", message, &self.holds)),
+        };
+        let socket = ydotool::socket_path_for_command().ok().map(|path| path.display().to_string());
+        // Start the watchdog before the press, so a crash right after the
+        // press still releases it.
+        let watchdog = crate::hold::spawn_watchdog(&support.executable, socket.as_deref(), &input, hold_ms).ok();
+        let _guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        if let Err(message) = run_ydotool(&input.down_args()).await {
+            if let Some(pid) = watchdog {
+                crate::hold::stop_watchdog(pid);
+            }
+            return Json(HoldOutput::failed("input_down", message, &self.holds));
+        }
+        let (generation, replaced) = self.holds.insert(input.clone(), hold_ms, watchdog);
+        if let Some(pid) = replaced {
+            crate::hold::stop_watchdog(pid);
+        }
+        let holds = Arc::clone(&self.holds);
+        let deadline_input = input.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(hold_ms)).await;
+            if let Some(held) = holds.take(&deadline_input, Some(generation)) {
+                let _ = run_ydotool(&held.input.up_args()).await;
+                if let Some(pid) = held.watchdog {
+                    crate::hold::stop_watchdog(pid);
+                }
+            }
+        });
+        let mut output = HoldOutput::ok(
+            "input_down",
+            format!("Holding {} for at most {hold_ms} ms.", input.label()),
+            &self.holds,
+        );
+        output.hold_ms = Some(hold_ms);
+        output.watchdog = watchdog.is_some();
+        Json(output)
+    }
+
+    #[tool(
+        name = "input_up",
+        description = "Release one key or pointer button held by input_down. Give the same key or button. Releasing an input that is not held still sends the release event, which is harmless.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn input_up(&self, Parameters(params): Parameters<HoldParams>) -> Json<HoldOutput> {
+        let input = match params.hold_input() {
+            Ok(input) => input,
+            Err(message) => return Json(HoldOutput::failed("input_up", message, &self.holds)),
+        };
+        let held = self.holds.take(&input, None);
+        let _guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        let result = run_ydotool(&input.up_args()).await;
+        if let Some(pid) = held.as_ref().and_then(|held| held.watchdog) {
+            crate::hold::stop_watchdog(pid);
+        }
+        match result {
+            Ok(_) => Json(HoldOutput::ok(
+                "input_up",
+                if held.is_some() {
+                    format!("Released {}.", input.label())
+                } else {
+                    format!("{} was not held; sent the release anyway.", input.label())
+                },
+                &self.holds,
+            )),
+            Err(message) => Json(HoldOutput::failed("input_up", message, &self.holds)),
+        }
+    }
+
+    #[tool(
+        name = "release_all",
+        description = "Release every key and pointer button held by input_down, at once. Use it to stop automation or recover from an error.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn release_all(&self) -> Json<HoldOutput> {
+        let released = release_all_holds(&self.holds).await;
+        Json(HoldOutput::ok(
+            "release_all",
+            format!("Released {released} held input(s)."),
+            &self.holds,
+        ))
+    }
+
+    #[tool(
+        name = "pointer_position",
+        description = "Read the pointer position in desktop coordinates, so a caller can confirm a move landed. Supported on Hyprland (hyprctl cursorpos).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn pointer_position(&self) -> Json<PointerPositionOutput> {
+        match tokio::task::spawn_blocking(crate::hold::hyprland_pointer_position).await.ok().flatten() {
+            Some((x, y)) => Json(PointerPositionOutput { ok: true, x: Some(x), y: Some(y), source: "hyprctl cursorpos".into() }),
+            None => Json(PointerPositionOutput { ok: false, x: None, y: None, source: "unavailable: pointer readback needs Hyprland".into() }),
+        }
+    }
+
+    #[tool(
+        name = "move_pointer",
+        description = "Move the pointer to absolute desktop coordinates without clicking, for hover menus and tooltips. Uses the same desktop coordinate pixels as click.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn move_pointer(&self, Parameters(params): Parameters<MovePointerParams>) -> Json<HoldOutput> {
+        let _guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        match run_ydotool(&absolute_mousemove_args(params.x, params.y)).await {
+            Ok(_) => Json(HoldOutput::ok("move_pointer", format!("Moved the pointer to {}, {}.", params.x, params.y), &self.holds)),
+            Err(message) => Json(HoldOutput::failed("move_pointer", message, &self.holds)),
+        }
+    }
+
+    #[tool(
         name = "move_window",
         output_schema = rmcp::handler::server::tool::schema_for_output::<WindowGeometryToolOutput>(),
         description = "Move a window to a new desktop position (frame top-left in desktop coordinates). Useful to recover windows that are partially off-screen. Works through the computer-use-linux GNOME Shell extension or a generic X11/EWMH window manager (wmctrl). Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
@@ -3644,6 +3791,7 @@ async fn execute_shell(params: RunShellParams) -> RunShellOutput {
 pub async fn serve_mcp() -> Result<()> {
     let server = ComputerUseLinux::default();
     let indicator = Arc::clone(&server.indicator);
+    let holds = Arc::clone(&server.holds);
     let tree_spiller = Arc::clone(&server.tree_spiller);
     tree_spiller.sweep();
     let running = server.serve(rmcp::transport::stdio()).await?;
@@ -3656,6 +3804,8 @@ pub async fn serve_mcp() -> Result<()> {
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let signal = tokio::select! {
         result = running.waiting() => {
+            // The client is gone: release anything still held before exiting.
+            release_all_holds(&holds).await;
             tree_spiller.remove_current();
             result?;
             return Ok(());
@@ -3663,6 +3813,7 @@ pub async fn serve_mcp() -> Result<()> {
         _ = terminate.recv() => libc::SIGTERM,
         _ = interrupt.recv() => libc::SIGINT,
     };
+    release_all_holds(&holds).await;
     tree_spiller.remove_current();
     // Exit now: returning would wait forever for the stdin reader thread.
     std::process::exit(128 + signal);
@@ -4773,6 +4924,84 @@ struct DragParams {
     end_y: i32,
     #[serde(flatten)]
     capture: PostActionCaptureParams,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct HoldParams {
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    button: Option<String>,
+    /// Hold duration in ms for input_down. Default and maximum 1000.
+    #[serde(default)]
+    hold_ms: Option<u64>,
+}
+
+impl HoldParams {
+    fn hold_input(&self) -> std::result::Result<crate::hold::HoldInput, String> {
+        match (self.key.as_deref(), self.button.as_deref()) {
+            (Some(key), None) => {
+                if key.contains('+') {
+                    return Err("Hold one key at a time: no '+' chords. Hold each modifier with its own input_down.".into());
+                }
+                match key_chord(key) {
+                    Some((modifiers, code)) if modifiers.is_empty() => Ok(crate::hold::HoldInput::Key(code)),
+                    _ => Err("Unsupported key. Use press_key grammar for one key, such as Shift, Ctrl, a or Enter.".into()),
+                }
+            }
+            (None, Some(button)) => crate::hold::HoldButton::from_name(button)
+                .map(crate::hold::HoldInput::Button)
+                .ok_or_else(|| "Unsupported button. Use left, right or middle.".into()),
+            _ => Err("Give exactly one of key or button.".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+struct HoldOutput {
+    ok: bool,
+    action: String,
+    message: String,
+    /// Inputs still held after this call.
+    held: Vec<String>,
+    hold_ms: Option<u64>,
+    /// Whether a detached watchdog guards this hold.
+    watchdog: bool,
+}
+
+impl HoldOutput {
+    fn ok(action: &str, message: String, holds: &crate::hold::HoldRegistry) -> Self {
+        Self { ok: true, action: action.into(), message, held: holds.labels(), hold_ms: None, watchdog: false }
+    }
+    fn failed(action: &str, message: String, holds: &crate::hold::HoldRegistry) -> Self {
+        Self { ok: false, action: action.into(), message, held: holds.labels(), hold_ms: None, watchdog: false }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct MovePointerParams {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+struct PointerPositionOutput {
+    ok: bool,
+    x: Option<i32>,
+    y: Option<i32>,
+    source: String,
+}
+
+async fn release_all_holds(holds: &crate::hold::HoldRegistry) -> usize {
+    let held = holds.take_all();
+    let count = held.len();
+    for entry in held {
+        let _ = run_ydotool(&entry.input.up_args()).await;
+        if let Some(pid) = entry.watchdog {
+            crate::hold::stop_watchdog(pid);
+        }
+    }
+    count
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
@@ -14129,6 +14358,7 @@ esac
             focused_window: Some(focused),
             exact_window_focused: false,
             app_focused: true,
+            was_already_focused: false,
             backend: KWIN_BACKEND.to_string(),
             note: String::new(),
         };
@@ -18487,6 +18717,7 @@ echo "0x00000007 0 0 0 0 $size fixture.Fixture host Fixture"
                         focused_window: Some(window),
                         exact_window_focused: true,
                         app_focused: true,
+                        was_already_focused: false,
                         backend: "test".to_string(),
                         note: String::new(),
                     }),

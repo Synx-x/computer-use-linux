@@ -13,6 +13,7 @@ mod diagnostics_impl;
 mod ei_input;
 mod gnome_extension;
 mod hyprland_input;
+mod hold;
 mod identity;
 pub mod nested_input;
 pub mod indicator;
