@@ -237,6 +237,10 @@ struct ActMark {
     x: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     y: Option<u32>,
+    /// Other text on the same row, so one of several identical buttons can be
+    /// told apart by the label beside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row: Option<String>,
 }
 
 /// The live check get_app_state compares a cached report's
@@ -1359,6 +1363,7 @@ impl ComputerUseLinux {
                     action: Some(action),
                     x: None,
                     y: None,
+                    row: None,
                 });
             }
             if let (Some(after), Some(area)) = (frame_after.as_ref(), text_area) {
@@ -1372,8 +1377,26 @@ impl ComputerUseLinux {
                             action: None,
                             x: Some(line.x),
                             y: Some(line.y),
+                            row: None,
                         });
                     }
+                }
+            }
+            let rows: Vec<(u32, u32, String)> = marks
+                .iter()
+                .filter_map(|m| Some((m.x?, m.y?, m.text.clone())))
+                .collect();
+            for m in marks.iter_mut() {
+                let (Some(mx), Some(my)) = (m.x, m.y) else {
+                    continue;
+                };
+                let beside: Vec<&str> = rows
+                    .iter()
+                    .filter(|(x, y, _)| y.abs_diff(my) <= 14 && *x != mx)
+                    .map(|(_, _, t)| t.as_str())
+                    .collect();
+                if !beside.is_empty() {
+                    m.row = Some(beside.join(" | "));
                 }
             }
             marks_view = serde_json::json!(marks);
