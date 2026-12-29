@@ -1115,7 +1115,10 @@ impl ComputerUseLinux {
             (requested.clone(), None)
         };
         let text_mode = observe == "text";
-        let wants_marks = is_look && (params.marks.unwrap_or(false) || text_mode);
+        let wants_marks = is_look
+            && (params.marks.unwrap_or(false)
+                || text_mode
+                || act_default_observe().as_deref() == Some("text"));
         let needs_frames = observe != "none" || expect.is_some() || wants_marks;
 
         // Focus once up front so the before-frame shows the window on top.
