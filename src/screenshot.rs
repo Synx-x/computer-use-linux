@@ -263,16 +263,32 @@ fn cleanup_screenshot_path(strategy: ScreenshotCleanup, portal_file: Option<File
     }
 }
 
+/// Environment variable capping the longest edge of every returned image,
+/// for a model that reads large images slowly. Coordinates stay exact,
+/// because each result reports its scale.
+const MAX_IMAGE_EDGE_ENV: &str = "COMPUTER_USE_LINUX_MAX_IMAGE_EDGE";
+
+fn image_edge_ceiling() -> u32 {
+    std::env::var(MAX_IMAGE_EDGE_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|value| *value >= 256)
+        .unwrap_or(ABSOLUTE_SCREENSHOT_MAX_DIMENSION)
+}
+
 impl ScreenshotPayloadOptions {
     fn resolve(self) -> ResolvedScreenshotPayloadOptions {
+        let ceiling = image_edge_ceiling();
         let max_width = self
             .max_width
             .unwrap_or(DEFAULT_SCREENSHOT_MAX_DIMENSION)
-            .clamp(1, ABSOLUTE_SCREENSHOT_MAX_DIMENSION);
+            .clamp(1, ABSOLUTE_SCREENSHOT_MAX_DIMENSION)
+            .min(ceiling);
         let max_height = self
             .max_height
             .unwrap_or(DEFAULT_SCREENSHOT_MAX_DIMENSION)
-            .clamp(1, ABSOLUTE_SCREENSHOT_MAX_DIMENSION);
+            .clamp(1, ABSOLUTE_SCREENSHOT_MAX_DIMENSION)
+            .min(ceiling);
         let max_bytes = self
             .max_bytes
             .unwrap_or(DEFAULT_SCREENSHOT_MAX_BYTES)

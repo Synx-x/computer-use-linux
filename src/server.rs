@@ -207,6 +207,21 @@ pub struct ComputerUseLinux {
     holds: Arc<crate::hold::HoldRegistry>,
 }
 
+/// After an `act` batch, the longest automatic wait for the window to stop
+/// changing, and the gap between the frames it compares.
+const ACT_AUTO_SETTLE_MAX_MS: u64 = 1_500;
+const ACT_AUTO_SETTLE_POLL_MS: u64 = 100;
+/// Default `observe` mode for `act` when the caller names none, such as
+/// `text` for a model that reads images slowly.
+const ACT_OBSERVE_ENV: &str = "COMPUTER_USE_LINUX_ACT_OBSERVE";
+
+fn act_default_observe() -> Option<String> {
+    env::var(ACT_OBSERVE_ENV)
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| matches!(value.as_str(), "delta" | "full" | "none" | "text"))
+}
+
 /// A numbered target a look returned. An AT-SPI mark is pressed through its
 /// own action. An OCR mark is re-read at its point before the click.
 #[derive(Debug, Clone, Serialize)]
@@ -1027,7 +1042,7 @@ impl ComputerUseLinux {
 
     #[tool(
         name = "act",
-        description = "Act and verify in one call. Look first with steps=[] and observe=\"full\". Then batch a whole sub-task, such as [click menu, click_text \"Save\"], and read steps[].ok and window.title. Coordinates are window-relative: image pixels / image.scale + image.crop origin. wait {ms} is a cap that ends when the window goes quiet. click_text clicks a visible label, pressing a button through the accessibility tree when it can. Enforced: a batch returns only the changed area, expects a change, and after a failed check input is refused until you look again. Optional: marks=true on a look numbers targets for click {mark: N}, and zoom {x,y,width,height} returns one region at full resolution.",
+        description = "Act and verify in one call. Look first with steps=[]. Then batch a whole sub-task, such as [click menu, click_text \"Save\"], and read steps[].ok and window.title. Coordinates are window-relative: image pixels / image.scale + image.crop origin. wait {ms} is a cap that ends when the window goes quiet. click_text clicks a visible label, pressing a button through the accessibility tree when it can. Enforced: a batch returns only the changed area, expects a change, and after a failed check input is refused until you look again. Optional: marks=true on a look numbers targets for click {mark: N}, and zoom {x,y,width,height} returns one region at full resolution. observe=\"text\" returns no image (the default when the server sets COMPUTER_USE_LINUX_ACT_OBSERVE=text; pass observe=\"full\" to see the picture): a look lists the window's buttons and text lines as numbered marks, and a batch lists the text lines in the changed area; click one with click {mark: N}. Click by mark number, not by guessed coordinates. Use it unless the screen has little text, such as a game or a canvas. A batch waits by itself until the window stops changing (settled_ms), so it needs no wait step after a click.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1081,8 +1096,10 @@ impl ComputerUseLinux {
         // The agent earns a full image with a pure look or right after a failed check.
         let requested = params
             .observe
-            .as_deref()
-            .unwrap_or("delta")
+            .clone()
+            .or_else(act_default_observe)
+            // A look exists to see the window, so it returns the whole of it.
+            .unwrap_or_else(|| if is_look { "full" } else { "delta" }.to_string())
             .to_ascii_lowercase();
         let (observe, observe_note) = if requested == "full" && !is_look && prior_failure.is_none()
         {
@@ -1093,7 +1110,8 @@ impl ComputerUseLinux {
         } else {
             (requested.clone(), None)
         };
-        let wants_marks = is_look && params.marks.unwrap_or(false);
+        let text_mode = observe == "text";
+        let wants_marks = is_look && (params.marks.unwrap_or(false) || text_mode);
         let needs_frames = observe != "none" || expect.is_some() || wants_marks;
 
         // Focus once up front so the before-frame shows the window on top.
@@ -1165,9 +1183,32 @@ impl ComputerUseLinux {
 
         let settle = params.settle_ms.unwrap_or(150).min(5_000);
         let (mut changed, mut region, mut frame_after) = (None, None, None);
+        let mut settled_ms = None;
         if needs_frames {
             tokio::time::sleep(Duration::from_millis(settle)).await;
-            if let Ok(after) = self.capture_window_frame(&window).await {
+            let mut captured = self.capture_window_frame(&window).await.ok();
+            // Without an explicit settle_ms, keep capturing until two frames in
+            // a row match, so the result shows the finished screen and the
+            // agent needs no wait step of its own.
+            if params.settle_ms.is_none() {
+                let started = std::time::Instant::now();
+                while started.elapsed() < Duration::from_millis(ACT_AUTO_SETTLE_MAX_MS) {
+                    let Some(previous) = captured.as_ref() else {
+                        break;
+                    };
+                    tokio::time::sleep(Duration::from_millis(ACT_AUTO_SETTLE_POLL_MS)).await;
+                    let Ok(next) = self.capture_window_frame(&window).await else {
+                        break;
+                    };
+                    let quiet = Self::is_quiet(previous, &next, mask.as_deref());
+                    captured = Some(next);
+                    if quiet {
+                        break;
+                    }
+                }
+                settled_ms = Some(settle + started.elapsed().as_millis() as u64);
+            }
+            if let Some(after) = captured {
                 if let Some(before) = before.as_ref() {
                     region = crate::act::changed_region_masked(before, &after, mask.as_deref())
                         // On an animated page, stray tiles outside the mask are noise.
@@ -1222,6 +1263,7 @@ impl ComputerUseLinux {
             });
             let crop = match (observe.as_str(), region) {
                 _ if zoom.is_some() => zoom,
+                ("text", _) => None,
                 ("full", _) => Some((0, 0, w, h)),
                 ("delta", Some(r)) => Some(crate::act::padded(r, w, h)),
                 _ => None,
@@ -1286,9 +1328,23 @@ impl ComputerUseLinux {
         // text read from the screen. Only a look computes them, since OCR of a
         // whole window costs about a second.
         let mut marks_view = serde_json::Value::Null;
-        if is_look && params.marks.unwrap_or(false) {
+        let text_area = match (is_look || navigated, region, frame_after.as_ref()) {
+            (true, _, Some(after)) => Some((0, 0, after.width(), after.height())),
+            (false, Some(r), Some(after)) => {
+                Some(crate::act::padded(r, after.width(), after.height()))
+            }
+            _ => None,
+        };
+        if wants_marks || (text_mode && !is_look) {
             let mut marks = Vec::new();
-            for (name, object_ref, action) in self.pressable_nodes(&window).await {
+            // The pressable controls describe the whole window, so list them
+            // for a look or a new page, not for a small change.
+            let pressables = if is_look || navigated {
+                self.pressable_nodes(&window).await
+            } else {
+                Vec::new()
+            };
+            for (name, object_ref, action) in pressables {
                 if marks
                     .iter()
                     .any(|m: &ActMark| m.text == name && m.source == "accessibility")
@@ -1305,10 +1361,8 @@ impl ComputerUseLinux {
                     y: None,
                 });
             }
-            if let Some(after) = frame_after.as_ref() {
-                if let Ok(lines) =
-                    crate::act::ocr_lines(after, (0, 0, after.width(), after.height()))
-                {
+            if let (Some(after), Some(area)) = (frame_after.as_ref(), text_area) {
+                if let Ok(lines) = crate::act::ocr_lines(after, area) {
                     for line in lines {
                         marks.push(ActMark {
                             mark: marks.len() as u32 + 1,
@@ -1329,6 +1383,7 @@ impl ComputerUseLinux {
         }
         let summary = serde_json::json!({
             "marks": marks_view,
+            "settled_ms": settled_ms,
             "ok": all_ok && expect_passed != Some(false),
             "steps": step_results,
             "changed": changed,
@@ -4634,13 +4689,15 @@ struct ActParams {
     /// Steps run in order; the batch stops at the first failure.
     steps: Vec<ActStep>,
     /// What to return after the steps: "delta" (default) crops only the
-    /// changed area, "full" returns the whole window, "none" returns no image.
+    /// changed area, "full" returns the whole window, "none" returns no image,
+    /// "text" returns numbered text and button marks instead of an image.
     #[serde(default)]
     observe: Option<String>,
     /// Optional prediction checked after the steps: "change" or "no_change".
     #[serde(default)]
     expect: Option<String>,
-    /// Wait before the after-capture, in ms (default 150, max 5000).
+    /// Wait before the after-capture, in ms (max 5000). Unset, the batch
+    /// waits 150 ms and then until the window stops changing, up to 1.5 s.
     #[serde(default)]
     settle_ms: Option<u64>,
     /// With steps=[]: also list numbered targets (buttons from the
@@ -5272,13 +5329,29 @@ impl ComputerUseLinux {
     /// name, object ref and action. Dotted names such as "default.activate"
     /// are app-level actions, not a press.
     async fn pressable_nodes(&self, window: &WindowInfo) -> Vec<(String, String, String)> {
-        let Ok(nodes) = crate::atspi_tree::snapshot_tree(None, window.pid, 600, 40).await else {
+        // Without a pid match the snapshot falls back to every app on the
+        // desktop, which would offer another window's buttons as marks.
+        let Ok(snapshot) = crate::atspi_tree::snapshot_accessibility_tree(
+            None,
+            window.pid,
+            window.title.as_deref(),
+            600,
+            40,
+        )
+        .await
+        else {
             return Vec::new();
         };
-        nodes
+        if window.pid.is_none() || snapshot.root_pid != window.pid {
+            return Vec::new();
+        }
+        snapshot
+            .nodes
             .into_iter()
             .filter(|n| {
-                n.states.iter().any(|s| s == "showing") && n.states.iter().any(|s| s == "sensitive")
+                ["showing", "visible", "sensitive"]
+                    .iter()
+                    .all(|want| n.states.iter().any(|s| s == want))
             })
             .filter_map(|n| {
                 let name = n.name.clone()?.trim().to_string();
@@ -5454,10 +5527,21 @@ impl ComputerUseLinux {
                     w,
                     h,
                 );
-                let target = match crate::act::find_text(&frame, region, &mark.text) {
+                let mut target = match crate::act::find_text(&frame, region, &mark.text) {
                     Ok(found) => found.into_iter().next(),
                     Err(e) => return (label, Err(format!("text check failed: {e:#}"))),
                 };
+                // The label may have moved (a menu still sliding in). A label
+                // that is unique in the whole window is still the same target.
+                if target.is_none() {
+                    if let Ok(found) =
+                        crate::act::find_text(&frame, (0, 0, w, h), &mark.text)
+                    {
+                        if found.len() == 1 {
+                            target = found.into_iter().next();
+                        }
+                    }
+                }
                 let Some(target) = target else {
                     return (
                         label,
