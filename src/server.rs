@@ -1118,7 +1118,7 @@ impl ComputerUseLinux {
         let wants_marks = is_look
             && (params.marks.unwrap_or(false)
                 || text_mode
-                || act_default_observe().as_deref() == Some("text"));
+                || (observe != "none" && act_default_observe().as_deref() == Some("text")));
         let needs_frames = observe != "none" || expect.is_some() || wants_marks;
 
         // Focus once up front so the before-frame shows the window on top.
@@ -1626,7 +1626,10 @@ impl ComputerUseLinux {
                 }
             };
             owner_target = focus_owner_target(focus.as_ref(), params.pid, params.window_id);
-            if focus.as_ref().is_some_and(|focus| !focus.was_already_focused) {
+            if focus
+                .as_ref()
+                .is_some_and(|focus| !focus.was_already_focused)
+            {
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
             // Window-relative coordinates: translate by the window's top-left so
@@ -2257,7 +2260,10 @@ impl ComputerUseLinux {
                 }
             };
             owner_target = focus_owner_target(focus.as_ref(), params.pid, params.window_id);
-            if focus.as_ref().is_some_and(|focus| !focus.was_already_focused) {
+            if focus
+                .as_ref()
+                .is_some_and(|focus| !focus.was_already_focused)
+            {
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
             if params.relative == Some(true) {
@@ -3417,10 +3423,14 @@ impl ComputerUseLinux {
             Ok(support) => support,
             Err(message) => return Json(HoldOutput::failed("input_down", message, &self.holds)),
         };
-        let socket = ydotool::socket_path_for_command().ok().map(|path| path.display().to_string());
+        let socket = ydotool::socket_path_for_command()
+            .ok()
+            .map(|path| path.display().to_string());
         // Start the watchdog before the press, so a crash right after the
         // press still releases it.
-        let watchdog = crate::hold::spawn_watchdog(&support.executable, socket.as_deref(), &input, hold_ms).ok();
+        let watchdog =
+            crate::hold::spawn_watchdog(&support.executable, socket.as_deref(), &input, hold_ms)
+                .ok();
         let _guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
         if let Err(message) = run_ydotool(&input.down_args()).await {
             if let Some(pid) = watchdog {
@@ -3518,9 +3528,23 @@ impl ComputerUseLinux {
         )
     )]
     async fn pointer_position(&self) -> Json<PointerPositionOutput> {
-        match tokio::task::spawn_blocking(crate::hold::hyprland_pointer_position).await.ok().flatten() {
-            Some((x, y)) => Json(PointerPositionOutput { ok: true, x: Some(x), y: Some(y), source: "hyprctl cursorpos".into() }),
-            None => Json(PointerPositionOutput { ok: false, x: None, y: None, source: "unavailable: pointer readback needs Hyprland".into() }),
+        match tokio::task::spawn_blocking(crate::hold::hyprland_pointer_position)
+            .await
+            .ok()
+            .flatten()
+        {
+            Some((x, y)) => Json(PointerPositionOutput {
+                ok: true,
+                x: Some(x),
+                y: Some(y),
+                source: "hyprctl cursorpos".into(),
+            }),
+            None => Json(PointerPositionOutput {
+                ok: false,
+                x: None,
+                y: None,
+                source: "unavailable: pointer readback needs Hyprland".into(),
+            }),
         }
     }
 
@@ -3534,10 +3558,17 @@ impl ComputerUseLinux {
             open_world_hint = true
         )
     )]
-    async fn move_pointer(&self, Parameters(params): Parameters<MovePointerParams>) -> Json<HoldOutput> {
+    async fn move_pointer(
+        &self,
+        Parameters(params): Parameters<MovePointerParams>,
+    ) -> Json<HoldOutput> {
         let _guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
         match run_ydotool(&absolute_mousemove_args(params.x, params.y)).await {
-            Ok(_) => Json(HoldOutput::ok("move_pointer", format!("Moved the pointer to {}, {}.", params.x, params.y), &self.holds)),
+            Ok(_) => Json(HoldOutput::ok(
+                "move_pointer",
+                format!("Moved the pointer to {}, {}.", params.x, params.y),
+                &self.holds,
+            )),
             Err(message) => Json(HoldOutput::failed("move_pointer", message, &self.holds)),
         }
     }
@@ -5070,10 +5101,24 @@ struct HoldOutput {
 
 impl HoldOutput {
     fn ok(action: &str, message: String, holds: &crate::hold::HoldRegistry) -> Self {
-        Self { ok: true, action: action.into(), message, held: holds.labels(), hold_ms: None, watchdog: false }
+        Self {
+            ok: true,
+            action: action.into(),
+            message,
+            held: holds.labels(),
+            hold_ms: None,
+            watchdog: false,
+        }
     }
     fn failed(action: &str, message: String, holds: &crate::hold::HoldRegistry) -> Self {
-        Self { ok: false, action: action.into(), message, held: holds.labels(), hold_ms: None, watchdog: false }
+        Self {
+            ok: false,
+            action: action.into(),
+            message,
+            held: holds.labels(),
+            hold_ms: None,
+            watchdog: false,
+        }
     }
 }
 
@@ -5560,9 +5605,7 @@ impl ComputerUseLinux {
                 // The label may have moved (a menu still sliding in). A label
                 // that is unique in the whole window is still the same target.
                 if target.is_none() {
-                    if let Ok(found) =
-                        crate::act::find_text(&frame, (0, 0, w, h), &mark.text)
-                    {
+                    if let Ok(found) = crate::act::find_text(&frame, (0, 0, w, h), &mark.text) {
                         if found.len() == 1 {
                             target = found.into_iter().next();
                         }
@@ -11655,8 +11698,12 @@ fn looks_like_desktop_app(name: &str, command: &str) -> bool {
 mod tests {
     #[test]
     fn element_bounds_are_never_screen_points_on_wayland() {
-        assert!(super::element_bounds_unsafe_as_screen_point(Some("wayland")));
-        assert!(super::element_bounds_unsafe_as_screen_point(Some("Wayland")));
+        assert!(super::element_bounds_unsafe_as_screen_point(Some(
+            "wayland"
+        )));
+        assert!(super::element_bounds_unsafe_as_screen_point(Some(
+            "Wayland"
+        )));
         assert!(!super::element_bounds_unsafe_as_screen_point(Some("x11")));
         assert!(!super::element_bounds_unsafe_as_screen_point(None));
     }

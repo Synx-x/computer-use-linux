@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `act` accepts `observe="text"`, which returns numbered text and button marks instead of an image. `COMPUTER_USE_LINUX_ACT_OBSERVE` sets the default.
+- `COMPUTER_USE_LINUX_MAX_IMAGE_EDGE` caps the longest edge of every returned image.
+- Each text mark carries the other text on its row, so repeated buttons can be told apart.
+
+### Changed
+
+- `act` waits for the window to stop changing when `settle_ms` is unset, and reports `settled_ms`.
+
+### Fixed
+
+- Button marks come only from the target window.
+
 ## [0.7.36] - 2026-11-01
 
 ### Added
