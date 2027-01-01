@@ -115,14 +115,19 @@ pub(crate) async fn list() -> Result<Vec<Operation>> {
     parse_manifest(&String::from_utf8_lossy(&output.stdout))
 }
 
-pub(crate) async fn run(operation: &str, args: &[String], confirm: bool) -> Result<String> {
+/// Looks up an operation and applies the access gate, without running it.
+pub(crate) async fn prepare(operation: &str, args: &[String], confirm: bool) -> Result<Operation> {
     let ops = list().await?;
     let op = ops
-        .iter()
+        .into_iter()
         .find(|op| op.id == operation)
         .with_context(|| format!("unknown desktop operation {operation:?}: call with action list"))?;
-    check_call(op, args, confirm)?;
+    check_call(&op, args, confirm)?;
+    Ok(op)
+}
 
+/// Runs an operation that [`prepare`] accepted.
+pub(crate) async fn execute(op: &Operation, args: &[String]) -> Result<String> {
     let mut command = base_command();
     command.arg("run");
     if op.access == "confirm" {

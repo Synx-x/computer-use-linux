@@ -18,6 +18,7 @@ mod identity;
 pub mod nested_input;
 pub mod indicator;
 mod keyboard_keymap;
+mod keybinds;
 mod pixelflux;
 mod pointer_path;
 mod remote_desktop;

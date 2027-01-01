@@ -147,44 +147,6 @@ fn solid(color: Color) -> Paint<'static> {
     paint
 }
 
-/// Rounded panel with a soft drop shadow and a hairline border.
-pub fn panel(
-    pixmap: &mut Pixmap,
-    scale: f32,
-    rect: (f32, f32, f32, f32),
-    radius: f32,
-    fill: Color,
-    border: Color,
-    shadow_alpha: f32,
-) {
-    let transform = Transform::from_scale(scale, scale);
-    let (x, y, w, h) = rect;
-    // A few expanding translucent layers read as a blurred shadow.
-    for step in 1..=4 {
-        let grow = step as f32 * 2.0;
-        if let Some(path) = rounded_rect(
-            x - grow,
-            y - grow + 4.0,
-            w + 2.0 * grow,
-            h + 2.0 * grow,
-            radius + grow,
-        ) {
-            let paint = solid(
-                Color::from_rgba(0.0, 0.0, 0.0, shadow_alpha / 6.0).unwrap_or(Color::TRANSPARENT),
-            );
-            pixmap.fill_path(&path, &paint, FillRule::Winding, transform, None);
-        }
-    }
-    if let Some(path) = rounded_rect(x, y, w, h, radius) {
-        pixmap.fill_path(&path, &solid(fill), FillRule::Winding, transform, None);
-        let stroke = Stroke {
-            width: 1.0,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &solid(border), &stroke, transform, None);
-    }
-}
-
 pub fn fill_rounded(
     pixmap: &mut Pixmap,
     scale: f32,
@@ -387,5 +349,84 @@ pub fn arrow(pixmap: &mut Pixmap, scale: f32, from: (f32, f32), to: (f32, f32), 
         let (c, s) = (angle.cos(), angle.sin());
         let (rx, ry) = (-(ux * c - uy * s), -(ux * s + uy * c));
         line(pixmap, scale, to, (to.0 + rx * head, to.1 + ry * head), width, color);
+    }
+}
+
+/// A rectangle with one 45 degree face on each corner, over a small soft shoulder.
+pub fn cut_rect(x: f32, y: f32, w: f32, h: f32, cut: f32) -> Option<Path> {
+    let c = cut.clamp(0.0, (w.min(h) / 2.0).max(0.0));
+    let points = [
+        (x + c, y),
+        (x + w - c, y),
+        (x + w, y + c),
+        (x + w, y + h - c),
+        (x + w - c, y + h),
+        (x + c, y + h),
+        (x, y + h - c),
+        (x, y + c),
+    ];
+    let shoulder = c * 0.3;
+    let mut builder = PathBuilder::new();
+    let count = points.len();
+    for i in 0..count {
+        let (prev, here, next) = (points[(i + count - 1) % count], points[i], points[(i + 1) % count]);
+        let toward = |from: (f32, f32), to: (f32, f32), by: f32| {
+            let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+            let len = dx.hypot(dy).max(1e-3);
+            let by = by.min(len / 2.0);
+            (from.0 + dx / len * by, from.1 + dy / len * by)
+        };
+        let before = toward(here, prev, shoulder);
+        let after = toward(here, next, shoulder);
+        if i == 0 {
+            builder.move_to(before.0, before.1);
+        } else {
+            builder.line_to(before.0, before.1);
+        }
+        builder.quad_to(here.0, here.1, after.0, after.1);
+    }
+    builder.close();
+    builder.finish()
+}
+
+/// One part of the desktop's style: a cut or rounded shape with a fill, a fine
+/// line and an optional soft shadow, as (drop, blur, strength).
+pub fn part(
+    pixmap: &mut Pixmap,
+    scale: f32,
+    rect: (f32, f32, f32, f32),
+    corner: f32,
+    cut: bool,
+    fill: Color,
+    line: Color,
+    shadow: (f32, f32, f32),
+) {
+    let transform = Transform::from_scale(scale, scale);
+    let (x, y, w, h) = rect;
+    let shape = |grow: f32, drop: f32| {
+        if cut {
+            cut_rect(x - grow, y - grow + drop, w + 2.0 * grow, h + 2.0 * grow, corner + grow * 0.5)
+        } else {
+            rounded_rect(x - grow, y - grow + drop, w + 2.0 * grow, h + 2.0 * grow, corner + grow)
+        }
+    };
+    let (drop, blur, strength) = shadow;
+    if strength > 0.0 {
+        let layers = 5;
+        for step in 1..=layers {
+            let grow = blur * (step as f32 / layers as f32) * 0.5;
+            if let Some(path) = shape(grow, drop) {
+                let alpha = strength * 0.5 / layers as f32 * (1.0 - (step as f32 - 1.0) / layers as f32);
+                let paint = solid(Color::from_rgba(0.0, 0.0, 0.0, alpha).unwrap_or(Color::TRANSPARENT));
+                pixmap.fill_path(&path, &paint, FillRule::Winding, transform, None);
+            }
+        }
+    }
+    if let Some(path) = shape(0.0, 0.0) {
+        pixmap.fill_path(&path, &solid(fill), FillRule::Winding, transform, None);
+        if line.alpha() > 0.0 {
+            let stroke = Stroke { width: 1.0, ..Stroke::default() };
+            pixmap.stroke_path(&path, &solid(line), &stroke, transform, None);
+        }
     }
 }

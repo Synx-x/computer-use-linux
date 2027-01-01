@@ -417,12 +417,26 @@ impl ComputerUseLinux {
             }),
             DesktopOpsAction::Run => match params.operation.as_deref() {
                 Some(operation) => {
-                    crate::desktop_ops::run(
+                    match crate::desktop_ops::prepare(
                         operation,
                         &params.args,
                         params.confirm.unwrap_or(false),
                     )
                     .await
+                    {
+                        Ok(op) => {
+                            // Show the shortcut for what is about to happen, so the
+                            // person sees the keys before the result.
+                            if let Some((chord, label)) = crate::keybinds::chord_for(&op.id) {
+                                self.indicator
+                                    .keys_labeled(&chord, Some(label), crate::indicator::Secrecy::Safe)
+                                    .await;
+                                tokio::time::sleep(Duration::from_millis(1100)).await;
+                            }
+                            crate::desktop_ops::execute(&op, &params.args).await
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
                 None => Err(anyhow::anyhow!("action run needs an operation")),
             },
@@ -2179,7 +2193,7 @@ impl ComputerUseLinux {
             }
         };
 
-        self.indicator.text("set_value", &params.value, false).await;
+        self.indicator.text("set_value", &params.value, crate::indicator::Secrecy::Safe).await;
         match set_element_value(&object_ref, &params.value).await {
             Ok(ValueSetInvocation::Numeric { value }) => (
                 ActionOutput {
@@ -2905,8 +2919,8 @@ impl ComputerUseLinux {
                 focus,
             ));
         }
-        let secret = self.typing_into_secret(focus.as_ref()).await;
-        self.indicator.keys(&params.key, secret).await;
+        let secrecy = self.typing_secrecy(focus.as_ref()).await;
+        self.indicator.keys(&params.key, secrecy).await;
         let input_guard = Arc::new(input_guard);
         if let Some(chord) = xdotool_key_spec(&params.key) {
             if let Some(output) = self
@@ -3170,11 +3184,19 @@ impl ComputerUseLinux {
             ));
         }
         let hyprland_argument_mode = wtype_mode == Some(WtypeTextMode::Argument);
-        let (wtype_mode, secret) = if hyprland_argument_mode {
+        let (wtype_mode, secret, secrecy) = if hyprland_argument_mode {
             match hyprland_wtype_delivery(&params.text, self.input_focus_probe(focus.as_ref()))
                 .await
             {
-                Ok(mode) => (Some(mode), mode == WtypeTextMode::Stdin),
+                Ok(mode) => (
+                    Some(mode),
+                    mode == WtypeTextMode::Stdin,
+                    if mode == WtypeTextMode::Stdin {
+                        crate::indicator::Secrecy::Unknown
+                    } else {
+                        crate::indicator::Secrecy::Safe
+                    },
+                ),
                 Err(message) => {
                     return Json(action_result_with_focus(
                         "type_text",
@@ -3185,7 +3207,8 @@ impl ComputerUseLinux {
                 }
             }
         } else {
-            (wtype_mode, self.typing_into_secret(focus.as_ref()).await)
+            let secrecy = self.typing_secrecy(focus.as_ref()).await;
+            (wtype_mode, secrecy != crate::indicator::Secrecy::Safe, secrecy)
         };
         if let Some(mode) = wtype_mode {
             if let Err(message) = validate_wtype_privacy(mode, secret) {
@@ -3197,7 +3220,7 @@ impl ComputerUseLinux {
                 ));
             }
         }
-        self.indicator.text("type_text", &params.text, secret).await;
+        self.indicator.text("type_text", &params.text, secrecy).await;
         let input_guard = Arc::new(input_guard);
         if let Some(output) = self
             .pixelflux_send(
@@ -6835,11 +6858,13 @@ impl ComputerUseLinux {
             }
             _ => None,
         };
-        let secret = probe.as_ref().is_none_or(focus_requires_secret_protection);
+        let secrecy = probe
+            .as_ref()
+            .map_or(crate::indicator::Secrecy::Unknown, focus_secrecy);
         if action == "press_key" {
-            self.indicator.keys(shown, secret).await;
+            self.indicator.keys(shown, secrecy).await;
         } else {
-            self.indicator.text(action, shown, secret).await;
+            self.indicator.text(action, shown, secrecy).await;
         }
         let result =
             crate::windowing::backends::hyprland::send_key_events(window.window_id, &presses).await;
@@ -7038,16 +7063,17 @@ impl ComputerUseLinux {
     }
 
     /// Cosmetic secrecy probe: timeout only masks the indicator, never gates input.
-    async fn typing_into_secret(&self, focus: Option<&WindowFocusResult>) -> bool {
+    /// What is known about the focused field: safe, unknown or a password.
+    async fn typing_secrecy(&self, focus: Option<&WindowFocusResult>) -> crate::indicator::Secrecy {
         if !self.indicator.enabled() {
-            return true;
+            return crate::indicator::Secrecy::Secret;
         }
         timeout(Duration::from_millis(250), self.input_focus_probe(focus))
             .await
             .ok()
             .flatten()
             .as_ref()
-            .is_none_or(focus_requires_secret_protection)
+            .map_or(crate::indicator::Secrecy::Unknown, focus_secrecy)
     }
 
     /// Probe only the receiving app; the caller chooses its own time budget.
@@ -10869,6 +10895,18 @@ fn validate_wtype_privacy(mode: WtypeTextMode, secret: bool) -> std::result::Res
         return Err("Literal text was not sent: wtype argument mode is disabled for password fields and fields whose secrecy could not be determined. Enable the target application's accessibility support or use set_value on an editable field.".to_string());
     }
     Ok(())
+}
+
+/// Whether the focused field is a confirmed password field, a text field, or unknown.
+fn focus_secrecy(probe: &FocusProbe) -> crate::indicator::Secrecy {
+    use crate::indicator::Secrecy;
+    match probe {
+        FocusProbe::Found(element) if crate::indicator::is_password_role(&element.role) => {
+            Secrecy::Secret
+        }
+        _ if focus_requires_secret_protection(probe) => Secrecy::Unknown,
+        _ => Secrecy::Safe,
+    }
 }
 
 fn focus_requires_secret_protection(probe: &FocusProbe) -> bool {
@@ -15463,6 +15501,26 @@ esac
         ] {
             assert!(focus_requires_secret_protection(&probe));
         }
+    }
+
+    #[test]
+    fn only_a_password_role_is_a_confirmed_secret_for_the_overlay() {
+        use crate::indicator::Secrecy;
+        let mut element = FocusedElementSummary {
+            role: "entry".to_string(),
+            name: None,
+            editable: true,
+            states: vec!["focused".to_string(), "editable".to_string()],
+            is_terminal: false,
+        };
+        assert_eq!(focus_secrecy(&FocusProbe::Found(element.clone())), Secrecy::Safe);
+        element.role = "password text".to_string();
+        assert_eq!(focus_secrecy(&FocusProbe::Found(element.clone())), Secrecy::Secret);
+        element.role = "frame".to_string();
+        element.editable = false;
+        element.states.clear();
+        assert_eq!(focus_secrecy(&FocusProbe::Found(element)), Secrecy::Unknown);
+        assert_eq!(focus_secrecy(&FocusProbe::NoneFocused), Secrecy::Unknown);
     }
 
     #[tokio::test]

@@ -46,12 +46,28 @@ pub const CAPTURE_REPLY_EMPTY: &[u8] = b"empty";
 
 const DISABLE_ENV: &str = "COMPUTER_USE_LINUX_INDICATOR";
 const HIDE_TEXT_ENV: &str = "COMPUTER_USE_LINUX_INDICATOR_HIDE_TEXT";
+/// Show typed text even where the focused field could not be confirmed safe.
+const SHOW_TEXT_ENV: &str = "COMPUTER_USE_LINUX_INDICATOR_SHOW_TEXT";
 const AGENT_ENV: &str = "COMPUTER_USE_LINUX_AGENT_NAME";
 const BINARY_ENV: &str = "COMPUTER_USE_LINUX_INDICATOR_BIN";
 
+const GLIDE_ENV: &str = "COMPUTER_USE_LINUX_GLIDE_MS";
+const GLIDE_DEFAULT_MS: u64 = 800;
+
 /// How long the overlay cursor takes to reach a target. Pointer actions wait
-/// this long so the cursor lands before the real input happens.
-pub const GLIDE: Duration = Duration::from_millis(350);
+/// this long so the cursor lands before the real input happens. Slow enough
+/// for a person to follow the cursor across the screen. The environment
+/// variable `COMPUTER_USE_LINUX_GLIDE_MS` overrides it, from 250 to 2000 ms.
+pub fn glide() -> Duration {
+    static GLIDE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *GLIDE.get_or_init(|| {
+        let ms = env::var(GLIDE_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(GLIDE_DEFAULT_MS);
+        Duration::from_millis(ms.clamp(250, 2000))
+    })
+}
 /// Time for the compositor to drop overlay surfaces before a capture.
 pub const HIDE_SETTLE: Duration = Duration::from_millis(120);
 /// How long to wait for the overlay to answer `capture: begin`.
@@ -122,7 +138,13 @@ pub struct IndicatorEvent {
     /// Typed text (tail only, possibly masked).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Name of what the key chord does, e.g. `App launcher`, shown under the keycaps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
+
+/// Longest label shown under the keycaps.
+pub const KEYS_LABEL_LIMIT: usize = 40;
 
 /// Path of the overlay socket, or `None` without `XDG_RUNTIME_DIR`.
 pub fn socket_path() -> Option<PathBuf> {
@@ -266,6 +288,23 @@ fn disabled_value(value: Option<&str>) -> bool {
 
 /// Last `TEXT_LIMIT` characters, or a fixed mask that does not reveal the
 /// length.
+/// True when pressing the chord types a character into a field: a plain
+/// letter, digit, symbol or space, with at most Shift held.
+fn chord_reveals_text(chord: &str) -> bool {
+    let parts: Vec<String> = chord
+        .split('+')
+        .map(|key| key.trim().to_ascii_lowercase())
+        .filter(|key| !key.is_empty())
+        .collect();
+    let command_modifier = parts.iter().any(|key| {
+        matches!(
+            key.as_str(),
+            "ctrl" | "control" | "alt" | "option" | "super" | "meta" | "cmd" | "command" | "win"
+        )
+    });
+    !command_modifier && parts.iter().any(|key| key == "space" || key.chars().count() == 1)
+}
+
 fn shown_text(text: &str, mask: bool) -> String {
     if mask {
         return "••••••••".to_string();
@@ -291,6 +330,8 @@ enum Overlay {
 pub(crate) struct Indicator {
     enabled: bool,
     mask_text: bool,
+    /// Show text for a field that is not a confirmed password field.
+    show_unconfirmed: bool,
     agent_override: Option<String>,
     peer: OnceLock<Peer<RoleServer>>,
     socket: Option<UnixDatagram>,
@@ -312,6 +353,7 @@ impl Default for Indicator {
         Self {
             enabled: socket.is_some() && !disabled_value(env::var(DISABLE_ENV).ok().as_deref()),
             mask_text: env::var(HIDE_TEXT_ENV).ok().as_deref() == Some("1"),
+            show_unconfirmed: env::var(SHOW_TEXT_ENV).ok().as_deref() == Some("1"),
             agent_override: env::var(AGENT_ENV)
                 .ok()
                 .filter(|name| !name.trim().is_empty()),
@@ -387,7 +429,7 @@ impl Indicator {
             ..self.event(tool)
         };
         if self.send(&event).await {
-            tokio::time::sleep(GLIDE).await;
+            tokio::time::sleep(glide()).await;
         }
     }
 
@@ -410,10 +452,31 @@ impl Indicator {
         self.send(&self.event(tool)).await;
     }
 
-    pub(crate) async fn keys(&self, chord: &str, secret: bool) {
+    /// Whether text for a field of this kind stays off the overlay.
+    fn masked(&self, secrecy: Secrecy) -> bool {
+        self.mask_text
+            || match secrecy {
+                Secrecy::Safe => false,
+                Secrecy::Unknown => !self.show_unconfirmed,
+                Secrecy::Secret => true,
+            }
+    }
+
+    pub(crate) async fn keys(&self, chord: &str, secrecy: Secrecy) {
+        self.keys_labeled(chord, None, secrecy).await;
+    }
+
+    /// Shows a key chord as keycaps, with an optional name for what it does.
+    pub(crate) async fn keys_labeled(&self, chord: &str, label: Option<&str>, secrecy: Secrecy) {
+        let hide = self.masked(secrecy) && (self.mask_text || secrecy == Secrecy::Secret || chord_reveals_text(chord));
         let event = IndicatorEvent {
+            label: label
+                .filter(|_| !hide)
+                .map(|text| text.chars().take(KEYS_LABEL_LIMIT).collect()),
             // Character-by-character password entry must not leak through keycaps.
-            keys: if self.mask_text || secret {
+            // A chord with Ctrl, Alt or Super, or a named key such as Enter, types
+            // no character, so it shows even when the focused field is unknown.
+            keys: if hide {
                 vec!["••••••••".to_string()]
             } else {
                 chord
@@ -428,13 +491,14 @@ impl Indicator {
         self.send(&event).await;
     }
 
-    /// Shows entered text; `set_value` and `secret` are always masked.
-    pub(crate) async fn text(&self, tool: &str, text: &str, secret: bool) {
+    /// Shows entered text. `set_value` and a confirmed password field are always
+    /// masked, and so is a field of unknown kind unless the reader opted in.
+    pub(crate) async fn text(&self, tool: &str, text: &str, secrecy: Secrecy) {
         let event = IndicatorEvent {
             // An app can change a settable field to a password after the snapshot.
             text: Some(shown_text(
                 text,
-                self.mask_text || secret || tool == "set_value",
+                self.masked(secrecy) || tool == "set_value",
             )),
             ..self.event(tool)
         };
@@ -647,6 +711,23 @@ fn client_socket() -> Option<UnixDatagram> {
         .ok()
 }
 
+/// What the server knows about the field that keystrokes go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Secrecy {
+    /// A text field that is not a password field.
+    Safe,
+    /// A role that could not be read, a terminal, or no probe at all: it might
+    /// be a password prompt. `COMPUTER_USE_LINUX_INDICATOR_SHOW_TEXT=1` shows it.
+    Unknown,
+    /// The desktop reports a password field. Always masked.
+    Secret,
+}
+
+/// A role that the desktop itself calls a password field.
+pub(crate) fn is_password_role(role: &str) -> bool {
+    role.to_ascii_lowercase().contains("password")
+}
+
 /// Whether text for an element with this AT-SPI role must be masked: a
 /// password field (`password text`, or the `PasswordText` fallback name), or
 /// a role that could not be read and so might be one.
@@ -751,6 +832,7 @@ mod tests {
         Indicator {
             enabled,
             mask_text: false,
+            show_unconfirmed: false,
             agent_override: None,
             peer: OnceLock::new(),
             socket: Some(socket),
@@ -915,7 +997,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let sender = sender_for(&socket, true);
-        sender.text("set_value", "secret", false).await;
+        sender.text("set_value", "secret", Secrecy::Safe).await;
         let mut buf = [0u8; 512];
         let len = overlay.recv(&mut buf).unwrap();
         let event: IndicatorEvent = serde_json::from_slice(&buf[..len]).unwrap();
@@ -932,19 +1014,58 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let mut sender = sender_for(&socket, true);
-        for (secret, hide_text, expected) in [
-            (true, false, vec!["••••••••"]),
-            (false, true, vec!["••••••••"]),
-            (false, false, vec!["Shift", "a"]),
+        for (secrecy, hide_text, expected) in [
+            (Secrecy::Unknown, false, vec!["••••••••"]),
+            (Secrecy::Secret, false, vec!["••••••••"]),
+            (Secrecy::Safe, true, vec!["••••••••"]),
+            (Secrecy::Safe, false, vec!["Shift", "a"]),
         ] {
             sender.mask_text = hide_text;
-            sender.keys("Shift+a", secret).await;
+            sender.keys("Shift+a", secrecy).await;
             let mut buf = [0u8; 512];
             let len = overlay.recv(&mut buf).unwrap();
             let event: IndicatorEvent = serde_json::from_slice(&buf[..len]).unwrap();
             assert_eq!(event.keys, expected);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn showing_text_is_opt_in_and_never_covers_a_confirmed_password_field() {
+        let dir = scratch_dir("show-text");
+        let socket = dir.join(SOCKET_NAME);
+        let overlay = UnixDatagram::bind(&socket).unwrap();
+        overlay.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut sender = sender_for(&socket, true);
+        for (show, secrecy, expected) in [
+            (false, Secrecy::Unknown, "••••••••"),
+            (true, Secrecy::Unknown, "hello"),
+            (true, Secrecy::Secret, "••••••••"),
+            (true, Secrecy::Safe, "hello"),
+        ] {
+            sender.show_unconfirmed = show;
+            sender.text("type_text", "hello", secrecy).await;
+            let mut buf = [0u8; 512];
+            let len = overlay.recv(&mut buf).unwrap();
+            let event: IndicatorEvent = serde_json::from_slice(&buf[..len]).unwrap();
+            assert_eq!(event.text.as_deref(), Some(expected), "show={show} {secrecy:?}");
+        }
+        // Hide-text still wins over the opt-in.
+        sender.mask_text = true;
+        sender.text("type_text", "hello", Secrecy::Safe).await;
+        let mut buf = [0u8; 512];
+        let len = overlay.recv(&mut buf).unwrap();
+        let event: IndicatorEvent = serde_json::from_slice(&buf[..len]).unwrap();
+        assert_eq!(event.text.as_deref(), Some("••••••••"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_role_named_password_is_a_confirmed_secret() {
+        assert!(is_password_role("password text"));
+        assert!(is_password_role("PasswordText"));
+        assert!(!is_password_role("Entry"));
+        assert!(!is_password_role("terminal"));
     }
 
     #[tokio::test]
@@ -1081,6 +1202,16 @@ mod tests {
         assert!(shown_text(&long, false).ends_with("end"));
         assert_eq!(shown_text("пароль", true), shown_text("x", true));
         assert!(!shown_text("пароль", true).contains("пароль"));
+    }
+
+    #[test]
+    fn only_chords_that_type_a_character_count_as_text() {
+        for typed in ["a", "Shift+a", "7", "space", "Shift+1"] {
+            assert!(chord_reveals_text(typed), "{typed} types a character");
+        }
+        for command in ["ctrl+l", "Ctrl+Shift+C", "Super+Space", "Super+,", "alt+tab", "enter", "Escape", "F5", "Shift+Tab"] {
+            assert!(!chord_reveals_text(command), "{command} types no character");
+        }
     }
 
     #[test]

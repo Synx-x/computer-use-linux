@@ -17,6 +17,8 @@
 mod draw;
 mod font;
 mod gnome;
+mod theme;
+mod theme_data;
 
 use std::{
     collections::hash_map::DefaultHasher,
@@ -30,8 +32,8 @@ use std::{
 };
 
 use computer_use_linux::indicator::{
-    capture_lock_path, socket_path, Capture, IndicatorEvent, CAPTURE_REPLY_EMPTY,
-    CAPTURE_REPLY_SHOWN, GLIDE, HIDE_SETTLE,
+    capture_lock_path, glide, socket_path, Capture, IndicatorEvent, CAPTURE_REPLY_EMPTY,
+    CAPTURE_REPLY_SHOWN, HIDE_SETTLE,
 };
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
@@ -77,11 +79,13 @@ use draw::{Edge, CURSOR_SIZE};
 const IDLE_BEFORE_FADE: Duration = Duration::from_secs(8);
 const FADE_IN: f32 = 0.2;
 const FADE_OUT: f32 = 0.35;
-const PULSE: f32 = 0.45;
+const PULSE: f32 = 0.75;
+/// How long a trail point lingers behind the gliding cursor.
+const TRAIL_TTL: f32 = 0.7;
 /// Sway and breathing stop this long after an action, so a resting overlay
 /// stops redrawing.
 const SETTLE: f32 = 2.0;
-const KEYS_SHOWN: f32 = 2.2;
+const KEYS_SHOWN: f32 = 3.0;
 const EXIT_AFTER_IDLE: Duration = Duration::from_secs(600);
 const EDGE: u32 = 26;
 /// How long a mark stays, and how long its fade-out takes.
@@ -92,6 +96,9 @@ const NOTES_MAX: usize = 12;
 const PILL_SIZE: (u32, u32) = (560, 56);
 const PILL_TOP: i32 = 34;
 const BUBBLE_SIZE: (u32, u32) = (460, 48);
+/// Keycap HUD along the bottom of the screen.
+const HUD_SIZE: (u32, u32) = (900, 170);
+const HUD_BOTTOM: i32 = 90;
 const FRAME: Duration = Duration::from_millis(16);
 const RESTING_FRAME: Duration = Duration::from_millis(250);
 /// How often to look for the end of a capture that holds the overlay back.
@@ -132,6 +139,8 @@ enum Kind {
     Cursor,
     Pill,
     Bubble,
+    /// Large keycaps at the bottom of the screen for key presses.
+    Hud,
     Edge(EdgeKind),
     /// Full-output layer for marks the agent draws to show the person something.
     Notes,
@@ -234,7 +243,7 @@ impl Glide {
             to,
             start: Instant::now(),
             // Never longer than the server waits before the real input.
-            duration: (0.16 + dist / 4000.0).clamp(0.2, GLIDE.as_secs_f32() - 0.03),
+            duration: (0.35 + dist / 2500.0).min((glide().as_secs_f32() - 0.05).max(0.2)),
             press,
         }
     }
@@ -289,6 +298,15 @@ struct App {
     glide: Option<Glide>,
     pulse: Option<(Instant, (f32, f32))>,
     keyboard: Option<(Instant, Keyboard)>,
+    /// What the shown key chord does, e.g. `App launcher`.
+    keys_label: Option<String>,
+    /// The desktop's style and colours, read from Ryoku's files and followed live.
+    theme: theme::Theme,
+    theme_sources: theme::Sources,
+    theme_stamp: [Option<std::time::SystemTime>; 4],
+    theme_checked: Instant,
+    /// Recent cursor positions while it glides, drawn as a fading trail.
+    trail: Vec<(Instant, (f32, f32))>,
     last_action: Instant,
     shown_at: Instant,
     fading: Option<Instant>,
@@ -412,7 +430,7 @@ impl App {
     }
 
     fn settling(&self) -> bool {
-        self.last_action.elapsed().as_secs_f32() < SETTLE + GLIDE.as_secs_f32()
+        self.last_action.elapsed().as_secs_f32() < SETTLE + glide().as_secs_f32()
     }
 
     fn busy(&self) -> bool {
@@ -422,6 +440,7 @@ impl App {
             || self.settling()
             || self.shown_at.elapsed().as_secs_f32() < FADE_IN
             || self.keyboard.is_some()
+            || !self.trail.is_empty()
     }
 
     /// 0..1 envelope: fade in on show, fade out after idling.
@@ -444,6 +463,7 @@ impl App {
         self.tool = event.tool;
         self.last_action = Instant::now();
         self.fading = None;
+        self.keys_label = if event.keys.is_empty() { None } else { event.label };
         self.keyboard = if !event.keys.is_empty() {
             Some((Instant::now(), Keyboard::Keys(event.keys)))
         } else {
@@ -485,7 +505,7 @@ impl App {
     }
 
     fn ensure_notes(&mut self, qh: &QueueHandle<Self>) {
-        if self.notes.is_empty() {
+        if self.notes.is_empty() && self.trail.is_empty() {
             self.panels.retain(|panel| panel.kind != Kind::Notes);
             return;
         }
@@ -676,20 +696,61 @@ impl App {
         }
 
         match (&self.keyboard, cursor, pill_output) {
-            // Keystrokes go to the focused field, usually where the cursor last clicked.
-            (Some(_), Some((x, y)), _) => {
-                self.place(qh, Kind::Bubble, BUBBLE_SIZE, (x + 18.0, y + 22.0), (x, y));
+            // Key chords get big keycaps at the bottom of the screen.
+            (Some((_, Keyboard::Keys(_))), _, Some((_, rect))) => {
+                let left = rect.x + (rect.w - HUD_SIZE.0 as f32) / 2.0;
+                let top = rect.y + rect.h - (HUD_SIZE.1 as i32 + HUD_BOTTOM) as f32;
+                self.place(qh, Kind::Hud, HUD_SIZE, (left, top), (left, top));
+                self.panels.retain(|panel| panel.kind != Kind::Bubble);
             }
-            (Some(_), None, Some((_, rect))) => {
+            // Typed text goes to the focused field, usually where the cursor last clicked.
+            (Some((_, Keyboard::Text(_))), Some((x, y)), _) => {
+                self.place(qh, Kind::Bubble, BUBBLE_SIZE, (x + 18.0, y + 22.0), (x, y));
+                self.panels.retain(|panel| panel.kind != Kind::Hud);
+            }
+            (Some((_, Keyboard::Text(_))), None, Some((_, rect))) => {
                 let left = rect.x + (rect.w - BUBBLE_SIZE.0 as f32) / 2.0;
                 let top = rect.y + (PILL_TOP + PILL_SIZE.1 as i32) as f32;
                 self.place(qh, Kind::Bubble, BUBBLE_SIZE, (left, top), (left, top));
+                self.panels.retain(|panel| panel.kind != Kind::Hud);
             }
-            _ => self.panels.retain(|panel| panel.kind != Kind::Bubble),
+            _ => self
+                .panels
+                .retain(|panel| panel.kind != Kind::Bubble && panel.kind != Kind::Hud),
+        }
+    }
+
+    /// Follows a change of the desktop's style or colours without a restart.
+    fn follow_theme(&mut self) {
+        if self.theme_checked.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.theme_checked = Instant::now();
+        let stamp = self.theme_sources.stamp();
+        if stamp == self.theme_stamp {
+            return;
+        }
+        self.theme_stamp = stamp;
+        self.theme = theme::read(&self.theme_sources, self.theme.generation.wrapping_add(1));
+        self.sprite = None;
+        for panel in &mut self.panels {
+            panel.drawn = None;
         }
     }
 
     fn tick(&mut self, qh: &QueueHandle<Self>) {
+        self.follow_theme();
+        if let Some(position) = self.glide.as_ref().map(Glide::position) {
+            let moved = self
+                .trail
+                .last()
+                .is_none_or(|(_, last)| (last.0 - position.0).hypot(last.1 - position.1) > 3.0);
+            if moved {
+                self.trail.push((Instant::now(), position));
+            }
+        }
+        self.trail
+            .retain(|(at, _)| at.elapsed().as_secs_f32() < TRAIL_TTL);
         if let Some(glide) = &self.glide {
             if glide.progress() >= 1.0 {
                 if glide.press {
@@ -791,7 +852,7 @@ impl App {
             return;
         };
         let alpha = self.opacity();
-        let color = agent_color(&self.agent);
+        let color = self.theme.accent().color();
         let now = self.last_action.elapsed().as_secs_f32();
 
         // Everything that changes the picture goes into the signature.
@@ -801,6 +862,7 @@ impl App {
         ((scale * 120.0).round() as u32).hash(&mut signature);
         ((alpha * 100.0).round() as u32).hash(&mut signature);
         self.agent.hash(&mut signature);
+        self.theme.generation.hash(&mut signature);
 
         let panel_origin = (rect.x + margin.1 as f32, rect.y + margin.0 as f32);
         let cursor = self.cursor_position();
@@ -854,8 +916,22 @@ impl App {
                     None => {}
                 }
             }
+            Kind::Hud => {
+                let age = self.keyboard.as_ref().map_or(0.0, |(at, _)| at.elapsed().as_secs_f32());
+                (((age.min(1.5)) * 30.0) as u32, (keyboard_alpha * 50.0) as u32).hash(&mut signature);
+                self.keys_label.hash(&mut signature);
+                self.fonts.get().is_some().hash(&mut signature);
+                if let Some((_, Keyboard::Keys(keys))) = &self.keyboard {
+                    keys.hash(&mut signature);
+                }
+            }
             Kind::Edge(_) => {}
             Kind::Notes => {
+                self.trail.len().hash(&mut signature);
+                if let Some((at, point)) = self.trail.last() {
+                    ((point.0 as i32, point.1 as i32), (at.elapsed().as_secs_f32() * 30.0) as u32)
+                        .hash(&mut signature);
+                }
                 for live in &self.notes {
                     (
                         live.note.kind.as_str(),
@@ -884,15 +960,31 @@ impl App {
         match kind {
             Kind::Cursor => {
                 if let Some((t, center)) = pulse {
-                    let radius = 10.0 + 30.0 * (1.0 - (1.0 - t).powi(3));
-                    draw::ring(
-                        &mut pixmap,
-                        scale,
-                        center,
-                        radius,
-                        2.5,
-                        draw::with_alpha(color, 0.9 * (1.0 - t) * alpha),
-                    );
+                    // Three rings leave the click point one after another, over a soft flash.
+                    let ease = |t: f32| 1.0 - (1.0 - t).powi(3);
+                    if t < 0.3 {
+                        draw::circle(
+                            &mut pixmap,
+                            scale,
+                            center,
+                            16.0 * (1.0 - t / 0.3) + 4.0,
+                            draw::with_alpha(color, 0.55 * (1.0 - t / 0.3) * alpha),
+                        );
+                    }
+                    for (i, delay) in [0.0_f32, 0.14, 0.28].into_iter().enumerate() {
+                        let local = ((t - delay) / (1.0 - delay)).clamp(0.0, 1.0);
+                        if local <= 0.0 || local >= 1.0 {
+                            continue;
+                        }
+                        draw::ring(
+                            &mut pixmap,
+                            scale,
+                            center,
+                            8.0 + 42.0 * ease(local),
+                            3.2 - i as f32 * 0.7,
+                            draw::with_alpha(color, 0.95 * (1.0 - local) * alpha),
+                        );
+                    }
                 }
                 if let Some(point) = cursor {
                     let tip = (point.0 - panel_origin.0, point.1 - panel_origin.1);
@@ -906,6 +998,7 @@ impl App {
             Kind::Edge(edge) => draw::edge_glow(&mut pixmap, edge.edge(), color, alpha),
             Kind::Notes => self.draw_notes(&mut pixmap, scale, (rect.x, rect.y), size, color),
             Kind::Pill => self.draw_pill(&mut pixmap, scale, size, color, alpha, breath),
+            Kind::Hud => self.draw_hud(&mut pixmap, scale, size, alpha * keyboard_alpha),
             Kind::Bubble => {
                 self.draw_bubble(&mut pixmap, scale, color, alpha * keyboard_alpha, blink)
             }
@@ -943,6 +1036,23 @@ impl App {
         color: Color,
     ) {
         let output = Rect { x: origin.0, y: origin.1, w: size.0 as f32, h: size.1 as f32 };
+        // A comet trail behind the gliding cursor: wide and bright near the
+        // cursor, thin and faint where it has been longest.
+        for pair in self.trail.windows(2) {
+            let (from, to) = (&pair[0], &pair[1]);
+            let fresh = (1.0 - to.0.elapsed().as_secs_f32() / TRAIL_TTL).clamp(0.0, 1.0);
+            if fresh <= 0.0 {
+                continue;
+            }
+            draw::line(
+                pixmap,
+                scale,
+                (from.1 .0 - origin.0, from.1 .1 - origin.1),
+                (to.1 .0 - origin.0, to.1 .1 - origin.1),
+                2.0 + 8.0 * fresh,
+                draw::with_alpha(color, 0.6 * fresh * fresh),
+            );
+        }
         for live in &self.notes {
             let target = live.rect;
             let mid = (target.x + target.w / 2.0, target.y + target.h / 2.0);
@@ -979,13 +1089,8 @@ impl App {
                 let (bw, bh) = (text_w + 2.0 * pad, line + 2.0 * pad);
                 let bx = label_at.0.clamp(4.0, (size.0 as f32 - bw - 4.0).max(4.0));
                 let by = label_at.1.clamp(4.0, (size.1 as f32 - bh - 4.0).max(4.0));
-                draw::fill_rounded(
-                    pixmap,
-                    scale,
-                    (bx, by, bw, bh),
-                    8.0,
-                    Color::from_rgba(0.05, 0.05, 0.07, 0.86 * alpha).unwrap_or(Color::BLACK),
-                );
+                let text_ink =
+                    self.surface(pixmap, scale, (bx, by, bw, bh), theme::Part::Tooltip, alpha);
                 draw::stroke_rounded(pixmap, scale, (bx, by, bw, bh), 8.0, 1.5, ink);
                 font::draw(
                     pixmap,
@@ -993,7 +1098,7 @@ impl App {
                     font_size * scale,
                     ((bx + pad) * scale, (by + pad + ascent) * scale),
                     text,
-                    white(alpha),
+                    text_ink.with_alpha(alpha).color(),
                 );
             }
         }
@@ -1022,15 +1127,7 @@ impl App {
         let h = pad_y * 2.0 + line;
         let x = ((size.0 as f32 - w) / 2.0).max(0.0);
         let y = 6.0;
-        draw::panel(
-            pixmap,
-            scale,
-            (x, y, w, h),
-            h / 2.0,
-            Color::from_rgba(0.09, 0.09, 0.11, 0.86 * alpha).unwrap_or(Color::BLACK),
-            Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha).unwrap_or(Color::WHITE),
-            0.35 * alpha,
-        );
+        let ink = self.surface(pixmap, scale, (x, y, w, h), theme::Part::Snackbar, alpha);
         let cy = y + h / 2.0;
         draw::circle(
             pixmap,
@@ -1054,7 +1151,7 @@ impl App {
             text_size * scale,
             (text_x * scale, baseline * scale),
             &title,
-            white(0.95 * alpha),
+            ink.with_alpha(0.95 * alpha).color(),
         );
         font::draw(
             pixmap,
@@ -1062,12 +1159,13 @@ impl App {
             text_size * scale,
             ((text_x + title_w + gap) * scale, baseline * scale),
             label,
-            white(0.6 * alpha),
+            ink.with_alpha(0.62 * alpha).color(),
         );
     }
 
     fn draw_bubble(&self, pixmap: &mut Pixmap, scale: f32, color: Color, alpha: f32, blink: bool) {
-        let (Some(fonts), Some((_, keyboard))) = (self.fonts.get(), &self.keyboard) else {
+        let (Some(fonts), Some((_, Keyboard::Text(text)))) = (self.fonts.get(), &self.keyboard)
+        else {
             return;
         };
         if alpha <= 0.0 {
@@ -1076,121 +1174,173 @@ impl App {
         let (x, y, pad) = (8.0, 6.0, 8.0);
         let (ascent, line) = font::line_metrics(&fonts.regular, 13.0);
         let h = line + 2.0 * pad;
-        match keyboard {
-            Keyboard::Keys(keys) => {
-                let cap_pad = 9.0;
-                let plus_w = font::measure(&fonts.regular, 12.0, "+");
-                let widths: Vec<f32> = keys
-                    .iter()
-                    .map(|key| font::measure(&fonts.semibold, 13.0, key) + 2.0 * cap_pad)
-                    .collect();
-                let inner = widths.iter().sum::<f32>()
-                    + (keys.len().saturating_sub(1)) as f32 * (plus_w + 10.0);
-                let w = inner + 2.0 * pad;
-                self.bubble_frame(pixmap, scale, (x, y, w, h), color, alpha);
-                let mut cx = x + pad;
-                let cap_h = line + 4.0;
-                let cap_y = y + (h - cap_h) / 2.0;
-                for (i, (key, width)) in keys.iter().zip(&widths).enumerate() {
-                    if i > 0 {
-                        cx += 5.0;
-                        font::draw(
-                            pixmap,
-                            &fonts.regular,
-                            12.0 * scale,
-                            (cx * scale, (cap_y + 2.0 + ascent) * scale),
-                            "+",
-                            white(0.5 * alpha),
-                        );
-                        cx += plus_w + 5.0;
-                    }
-                    draw::fill_rounded(
-                        pixmap,
-                        scale,
-                        (cx, cap_y + 2.0, *width, cap_h),
-                        6.0,
-                        Color::from_rgba(0.0, 0.0, 0.0, 0.5 * alpha).unwrap_or(Color::BLACK),
-                    );
-                    draw::fill_rounded(
-                        pixmap,
-                        scale,
-                        (cx, cap_y, *width, cap_h),
-                        6.0,
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.10 * alpha).unwrap_or(Color::WHITE),
-                    );
-                    draw::stroke_rounded(
-                        pixmap,
-                        scale,
-                        (cx, cap_y, *width, cap_h),
-                        6.0,
-                        1.0,
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.30 * alpha).unwrap_or(Color::WHITE),
-                    );
-                    font::draw(
-                        pixmap,
-                        &fonts.semibold,
-                        13.0 * scale,
-                        ((cx + cap_pad) * scale, (cap_y + 2.0 + ascent) * scale),
-                        key,
-                        white(0.95 * alpha),
-                    );
-                    cx += width;
-                }
+        let shown: String = {
+            let chars: Vec<char> = text.chars().collect();
+            if chars.len() > 40 {
+                std::iter::once('…')
+                    .chain(chars[chars.len() - 40..].iter().copied())
+                    .collect()
+            } else {
+                text.clone()
             }
-            Keyboard::Text(text) => {
-                let shown: String = {
-                    let chars: Vec<char> = text.chars().collect();
-                    if chars.len() > 40 {
-                        std::iter::once('…')
-                            .chain(chars[chars.len() - 40..].iter().copied())
-                            .collect()
-                    } else {
-                        text.clone()
-                    }
-                };
-                let text_w = font::measure(&fonts.regular, 13.0, &shown);
-                let w = pad + text_w + 4.0 + 2.0 + pad;
-                self.bubble_frame(pixmap, scale, (x, y, w, h), color, alpha);
-                let baseline = y + pad + ascent;
-                let tx = x + pad;
-                font::draw(
-                    pixmap,
-                    &fonts.regular,
-                    13.0 * scale,
-                    (tx * scale, baseline * scale),
-                    &shown,
-                    white(0.95 * alpha),
-                );
-                if blink {
-                    draw::fill_rounded(
-                        pixmap,
-                        scale,
-                        (tx + text_w + 3.0, y + pad, 2.0, line),
-                        1.0,
-                        draw::with_alpha(color, alpha),
-                    );
-                }
-            }
+        };
+        let text_w = font::measure(&fonts.regular, 13.0, &shown);
+        let w = pad + text_w + 4.0 + 2.0 + pad;
+        let ink = self.surface(pixmap, scale, (x, y, w, h), theme::Part::Tooltip, alpha);
+        let baseline = y + pad + ascent;
+        let tx = x + pad;
+        font::draw(
+            pixmap,
+            &fonts.regular,
+            13.0 * scale,
+            (tx * scale, baseline * scale),
+            &shown,
+            ink.with_alpha(0.95 * alpha).color(),
+        );
+        if blink {
+            draw::fill_rounded(
+                pixmap,
+                scale,
+                (tx + text_w + 3.0, y + pad, 2.0, line),
+                1.0,
+                draw::with_alpha(color, alpha),
+            );
         }
     }
 
-    fn bubble_frame(
+    /// Big keycaps with an optional name of what the chord does, in the
+    /// desktop's style and colours. Each cap presses in turn, left to right.
+    fn draw_hud(&self, pixmap: &mut Pixmap, scale: f32, size: (u32, u32), alpha: f32) {
+        let (Some(fonts), Some((at, Keyboard::Keys(keys)))) = (self.fonts.get(), &self.keyboard)
+        else {
+            return;
+        };
+        if alpha <= 0.0 || keys.is_empty() {
+            return;
+        }
+        let age = at.elapsed().as_secs_f32();
+        let (key_size, label_size) = (28.0, 17.0);
+        let (cap_pad, gap, pad) = (22.0, 16.0, 26.0);
+        let (ascent, line) = font::line_metrics(&fonts.semibold, key_size);
+        let cap_h = line + 24.0;
+        let keys: Vec<String> = keys.iter().map(|key| keycap_name(key)).collect();
+        let widths: Vec<f32> = keys
+            .iter()
+            .map(|key| (font::measure(&fonts.semibold, key_size, key) + 2.0 * cap_pad).max(cap_h))
+            .collect();
+        let plus_w = font::measure(&fonts.regular, 22.0, "+");
+        let inner = widths.iter().sum::<f32>()
+            + keys.len().saturating_sub(1) as f32 * (plus_w + 2.0 * gap);
+        let label = self.keys_label.as_deref().filter(|text| !text.is_empty());
+        let (label_ascent, label_line) = font::line_metrics(&fonts.regular, label_size);
+        let label_w = label.map_or(0.0, |text| font::measure(&fonts.regular, label_size, text));
+        let w = (inner.max(label_w) + 2.0 * pad).min(size.0 as f32 - 4.0);
+        let top_pad = pad * 0.7;
+        let h = cap_h + 2.0 * top_pad + label.map_or(0.0, |_| label_line + 6.0);
+        let (x, y) = ((size.0 as f32 - w) / 2.0, 6.0);
+        let panel_ink = self.surface(pixmap, scale, (x, y, w, h), theme::Part::Snackbar, alpha);
+
+        let key = self.theme.part(theme::Part::Key);
+        let key_ink = self.theme.ink_on(key.fill);
+        let accent = self.theme.accent();
+        let cap_y = y + top_pad;
+        let mut cx = x + (w - inner) / 2.0;
+        for (i, (name, width)) in keys.iter().zip(&widths).enumerate() {
+            if i > 0 {
+                cx += gap;
+                font::draw(
+                    pixmap,
+                    &fonts.regular,
+                    22.0 * scale,
+                    (cx * scale, (cap_y + 2.0 + ascent) * scale),
+                    "+",
+                    panel_ink.with_alpha(0.5 * alpha).color(),
+                );
+                cx += plus_w + gap;
+            }
+            // 0..1..0 over 0.4 s, each cap 0.14 s after the one before it.
+            let lit = ((age - i as f32 * 0.14) / 0.4).clamp(0.0, 1.0);
+            let press = if lit > 0.0 && lit < 1.0 { (lit * PI).sin() } else { 0.0 };
+            // A cut corner grows from 3 to 5 under the finger. A round cap sinks 2 px.
+            let (corner, travel) = if key.cut {
+                (key.corner + 2.0 * press, 0.0)
+            } else {
+                (key.corner, 2.0 * press)
+            };
+            let corner = if corner == f32::MAX { cap_h / 2.0 } else { corner };
+            let rect = (cx, cap_y + travel, *width, cap_h);
+            draw::part(
+                pixmap,
+                scale,
+                rect,
+                corner,
+                key.cut,
+                key.fill.with_alpha(alpha).color(),
+                key.line.with_alpha(alpha).color(),
+                (0.0, 0.0, 0.0),
+            );
+            if press > 0.0 {
+                // What is chosen is tinted, never the full accent.
+                draw::part(
+                    pixmap,
+                    scale,
+                    rect,
+                    corner,
+                    key.cut,
+                    self.theme.palette.container.with_alpha(alpha * (0.6 + 0.4 * press)).color(),
+                    accent.with_alpha(alpha * press).color(),
+                    (0.0, 0.0, 0.0),
+                );
+            }
+            let text_w = font::measure(&fonts.semibold, key_size, name);
+            font::draw(
+                pixmap,
+                &fonts.semibold,
+                key_size * scale,
+                ((cx + (width - text_w) / 2.0) * scale, (rect.1 + 12.0 + ascent) * scale),
+                name,
+                key_ink.with_alpha(0.97 * alpha).color(),
+            );
+            cx += width;
+        }
+        if let Some(text) = label {
+            font::draw(
+                pixmap,
+                &fonts.regular,
+                label_size * scale,
+                (
+                    (x + (w - label_w) / 2.0) * scale,
+                    (cap_y + cap_h + 6.0 + label_ascent) * scale,
+                ),
+                text,
+                panel_ink.with_alpha(0.78 * alpha).color(),
+            );
+        }
+    }
+
+    /// Draws a floating surface in the desktop's style and returns the ink that reads on it.
+    fn surface(
         &self,
         pixmap: &mut Pixmap,
         scale: f32,
         rect: (f32, f32, f32, f32),
-        color: Color,
+        part: theme::Part,
         alpha: f32,
-    ) {
-        draw::panel(
+    ) -> theme::Rgba {
+        let look = self.theme.part(part);
+        // "Half the height" is a pill for a line of text, but not for a panel: cap it.
+        let corner = if look.corner == f32::MAX { (rect.3 / 2.0).min(22.0) } else { look.corner };
+        draw::part(
             pixmap,
             scale,
             rect,
-            10.0,
-            Color::from_rgba(0.09, 0.09, 0.11, 0.88 * alpha).unwrap_or(Color::BLACK),
-            draw::with_alpha(color, 0.55 * alpha),
-            0.35 * alpha,
+            corner,
+            look.cut,
+            look.fill.with_alpha(0.96 * alpha).color(),
+            look.line.with_alpha(alpha).color(),
+            (look.shadow.0, look.shadow.1, look.shadow.2 * alpha),
         );
+        self.theme.ink_on(look.fill)
     }
 
     fn panel_for_surface(&mut self, surface: &WlSurface) -> Option<usize> {
@@ -1201,6 +1351,15 @@ impl App {
 }
 
 /// 0..1 visibility of a mark: quick fade in, held, then a fade out at the end.
+/// Keycap text: `ctrl` becomes `Ctrl`, `l` becomes `L`, `,` stays as it is.
+fn keycap_name(key: &str) -> String {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 fn note_alpha(at: Instant) -> f32 {
     let age = at.elapsed().as_secs_f32();
     let fade_in = (age / 0.15).min(1.0);
@@ -1250,10 +1409,6 @@ fn lock_held(lock: &File) -> bool {
         // A failed probe cannot authorize drawing into an in-progress capture.
         Err(TryLockError::Error(_)) => true,
     }
-}
-
-fn white(alpha: f32) -> Color {
-    Color::from_rgba(1.0, 1.0, 1.0, alpha.clamp(0.0, 1.0)).unwrap_or(Color::WHITE)
 }
 
 impl CompositorHandler for App {
@@ -1487,6 +1642,7 @@ fn run_layer_shell() -> Result<(), String> {
             }
         });
     }
+    let theme_sources = theme::Sources::desktop();
     let mut app = App {
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
@@ -1515,6 +1671,12 @@ fn run_layer_shell() -> Result<(), String> {
         watching_hold: false,
         sprite: None,
         notes: Vec::new(),
+        keys_label: None,
+        trail: Vec::new(),
+        theme: theme::read(&theme_sources, 0),
+        theme_stamp: theme_sources.stamp(),
+        theme_sources,
+        theme_checked: Instant::now(),
         animating: false,
         exit: false,
     };
@@ -1612,6 +1774,15 @@ mod tests {
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
         Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn keycaps_start_with_a_capital() {
+        assert_eq!(keycap_name("ctrl"), "Ctrl");
+        assert_eq!(keycap_name("l"), "L");
+        assert_eq!(keycap_name(","), ",");
+        assert_eq!(keycap_name("Super"), "Super");
+        assert_eq!(keycap_name(""), "");
     }
 
     #[test]
