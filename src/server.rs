@@ -34,7 +34,7 @@ use crate::windows::{
     UNAVAILABLE_BACKEND,
 };
 use crate::ydotool;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rmcp::{
     handler::server::wrapper::{Json, Parameters},
     model::{CallToolResult, ContentBlock},
@@ -330,6 +330,107 @@ impl ComputerUseLinux {
                 .await
                 .expect("diagnostics task panicked"),
         )
+    }
+
+    #[tool(
+        name = "annotate",
+        description = "Draw on the screen to show the person something, as a teacher would: circle, box, arrow, underline, or a note beside a rectangle. x, y, w, h are pixels of the newest full-desktop screenshot, the same space click uses, so take a screenshot first. The mark fades after 20 seconds and takes no input. It is drawn by the overlay, so it is not in later screenshots. Fails when the overlay is off.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn annotate(&self, Parameters(params): Parameters<AnnotateParams>) -> CallToolResult {
+        let fail = |message: &str| CallToolResult::error(vec![ContentBlock::text(message.to_string())]);
+        let Some(space) = self.desktop_size.lock().ok().and_then(|guard| *guard) else {
+            return fail("take a full-desktop screenshot first: annotate needs its size to place the mark");
+        };
+        if params.w < 0 || params.h < 0 {
+            return fail("w and h must not be negative");
+        }
+        let text = params
+            .text
+            .map(|text| text.chars().take(crate::indicator::NOTE_TEXT_LIMIT).collect::<String>())
+            .filter(|text| !text.trim().is_empty());
+        let note = crate::indicator::Note {
+            kind: params.kind.as_str().to_string(),
+            x: params.x,
+            y: params.y,
+            w: params.w.max(1),
+            h: params.h.max(1),
+            space,
+            text,
+        };
+        if self.indicator.annotate(note).await {
+            CallToolResult::success(vec![ContentBlock::text("drawn".to_string())])
+        } else {
+            fail("the overlay is off or unreachable, so nothing was drawn")
+        }
+    }
+
+    #[tool(
+        name = "clear_annotations",
+        description = "Remove every mark that annotate drew.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn clear_annotations(&self) -> CallToolResult {
+        self.indicator.clear_notes().await;
+        CallToolResult::success(vec![ContentBlock::text("cleared".to_string())])
+    }
+
+    #[tool(
+        name = "desktop_ops",
+        description = "Run desktop shell operations that pointer and keyboard control cannot do cleanly: open the launcher, set volume, switch power profile, pin to the dock, change wallpaper, list and start virtual machines. action=list returns every operation with its access level and arguments. action=run executes one. Levels: read and change run at once. confirm operations (lock, suspend, shutdown, install, remove, end process) refuse until you pass confirm=true, which you may do only after the person has approved that exact operation. Needs a backend such as Ryoku's `ryoku agent`; without one the tool says so.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn desktop_ops(
+        &self,
+        Parameters(params): Parameters<DesktopOpsParams>,
+    ) -> CallToolResult {
+        let result = match params.action {
+            DesktopOpsAction::List => crate::desktop_ops::list().await.map(|ops| {
+                let rows: Vec<_> = ops
+                    .iter()
+                    .map(|op| {
+                        serde_json::json!({
+                            "operation": op.id,
+                            "label": op.label,
+                            "access": op.access,
+                            "arguments": op.arguments.iter().map(|a| format!("{}:{}", a.name, a.kind)).collect::<Vec<_>>(),
+                            "hint": op.hint,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({ "count": rows.len(), "operations": rows }).to_string()
+            }),
+            DesktopOpsAction::Run => match params.operation.as_deref() {
+                Some(operation) => {
+                    crate::desktop_ops::run(
+                        operation,
+                        &params.args,
+                        params.confirm.unwrap_or(false),
+                    )
+                    .await
+                }
+                None => Err(anyhow::anyhow!("action run needs an operation")),
+            },
+        };
+        match result {
+            Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))]),
+        }
     }
 
     #[tool(
@@ -939,6 +1040,9 @@ impl ComputerUseLinux {
     async fn capture_screenshot(&self, params: ScreenshotParams) -> Result<CallToolResult> {
         let _pipeline = crate::screenshot_impl::screenshot_pipeline_permit().await?;
         let target = params.window_target();
+        if params.output.is_some() && target.is_some() {
+            bail!("output cannot be combined with a window target: pick one");
+        }
         if let (Some(target), false) = (target.as_ref(), params.full_screen.unwrap_or(false)) {
             if let Some(result) = self.hyprland_background_screenshot(target, &params).await {
                 return result;
@@ -961,11 +1065,20 @@ impl ComputerUseLinux {
 
         let raw_capture = {
             let _hold = self.indicator.hold_for_capture().await?;
-            capture_screenshot_raw()
-                .await
-                .context("screenshot failed")?
+            match params.output.as_deref() {
+                Some(name) => crate::screenshot_impl::capture_output_raw(name)
+                    .await
+                    .with_context(|| format!("screenshot of output {name} failed"))?,
+                None => capture_screenshot_raw()
+                    .await
+                    .context("screenshot failed")?,
+            }
         };
-        self.cache_desktop_size(raw_capture.width, raw_capture.height);
+        // An output capture has its own origin, so it must not overwrite the
+        // cached full-desktop size that click coordinates are scaled against.
+        if params.output.is_none() {
+            self.cache_desktop_size(raw_capture.width, raw_capture.height);
+        }
 
         // Warn when the target window extends past the visible desktop: the
         // portal only captures on-screen pixels, so the crop silently loses the
@@ -1012,6 +1125,7 @@ impl ComputerUseLinux {
             "source": capture.source,
             "cropped_to_window": cropped,
             "window_title": window_label,
+            "output": params.output,
         });
         if let Some(note) = off_screen_note {
             caption["window_off_screen"] = serde_json::json!(true);
@@ -4072,6 +4186,68 @@ impl GetAppStateParams {
     }
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum AnnotateKind {
+    Circle,
+    Box,
+    Arrow,
+    Underline,
+    Note,
+}
+
+impl AnnotateKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Circle => "circle",
+            Self::Box => "box",
+            Self::Arrow => "arrow",
+            Self::Underline => "underline",
+            Self::Note => "note",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct AnnotateParams {
+    /// circle and box enclose the rectangle, arrow points at its top-left
+    /// corner, underline runs along its bottom, note sits beside it.
+    kind: AnnotateKind,
+    /// Left edge of the target, in newest-screenshot pixels.
+    x: i32,
+    /// Top edge of the target.
+    y: i32,
+    /// Width of the target. Use a small value for a single point.
+    w: i32,
+    /// Height of the target.
+    h: i32,
+    /// Caption shown in a label by the mark, up to 80 characters.
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum DesktopOpsAction {
+    List,
+    Run,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct DesktopOpsParams {
+    /// `list` shows every operation. `run` executes one.
+    action: DesktopOpsAction,
+    /// Operation id from `list`, such as `audio.volume`. Required for `run`.
+    #[serde(default)]
+    operation: Option<String>,
+    /// Positional arguments for the operation, in the order `list` shows.
+    #[serde(default)]
+    args: Vec<String>,
+    /// Pass true only after the person approved this exact confirm-level operation.
+    #[serde(default)]
+    confirm: Option<bool>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 struct ScreenshotParams {
     #[serde(
@@ -4095,6 +4271,11 @@ struct ScreenshotParams {
     /// Capture the whole desktop even when a window is targeted (default false).
     #[serde(default)]
     full_screen: Option<bool>,
+    /// Capture one display by its compositor name, such as `eDP-2` or
+    /// `HDMI-A-1`. Coordinates in the image are relative to that display, not
+    /// the whole desktop. Cannot be combined with a window target.
+    #[serde(default)]
+    output: Option<String>,
     /// Maximum returned screenshot width in pixels (default 1920, hard-capped).
     #[serde(default)]
     max_width: Option<u32>,
@@ -14129,6 +14310,7 @@ esac
             focused_window: Some(focused),
             exact_window_focused: false,
             app_focused: true,
+            was_already_focused: false,
             backend: KWIN_BACKEND.to_string(),
             note: String::new(),
         };
@@ -18487,6 +18669,7 @@ echo "0x00000007 0 0 0 0 $size fixture.Fixture host Fixture"
                         focused_window: Some(window),
                         exact_window_focused: true,
                         app_focused: true,
+                        was_already_focused: false,
                         backend: "test".to_string(),
                         note: String::new(),
                     }),

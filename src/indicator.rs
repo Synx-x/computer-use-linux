@@ -68,9 +68,35 @@ pub enum Capture {
     End,
 }
 
+/// A mark drawn on the screen to show the person something, as a teacher would.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    /// `circle`, `box`, `arrow`, `underline` or `note`.
+    pub kind: String,
+    /// Target rectangle in screenshot pixels.
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    /// Size of the full-desktop capture the rectangle refers to.
+    pub space: (u32, u32),
+    /// Caption, at most [`NOTE_TEXT_LIMIT`] characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// Longest caption a note carries.
+pub const NOTE_TEXT_LIMIT: usize = 80;
+
 /// One overlay update.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndicatorEvent {
+    /// A mark to draw; it stays for a fixed time and the overlay removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<Note>,
+    /// Remove every mark at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_notes: bool,
     /// Capture phase; such an event carries nothing else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<Capture>,
@@ -327,6 +353,24 @@ impl Indicator {
 
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Draws a mark on the screen. Returns false when the overlay is off or
+    /// unreachable, so the caller can say nothing was drawn.
+    pub(crate) async fn annotate(&self, note: Note) -> bool {
+        let event = IndicatorEvent {
+            note: Some(note),
+            ..self.event("annotate")
+        };
+        self.send(&event).await
+    }
+
+    pub(crate) async fn clear_notes(&self) -> bool {
+        let event = IndicatorEvent {
+            clear_notes: true,
+            ..self.event("annotate")
+        };
+        self.send(&event).await
     }
 
     /// Moves the overlay cursor to a point in screenshot pixels and waits until

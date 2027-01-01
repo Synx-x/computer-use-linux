@@ -163,7 +163,7 @@ The crate was extracted from [`codex-desktop-linux`](https://github.com/avifenes
 | | `setup_window_targeting` | Installs and enables the bundled GNOME Shell extension when `org.gnome.Shell.Introspect` is locked down. |
 | **Discovery & observation** | `get_app_state` | Combined screenshot + compacted AT-SPI accessibility tree with stable `element_index` handles. Scope with `app_name_or_bundle_identifier` or a window target (`window_id`, `pid`, `app_id`, `wm_class`, `title`). |
 | | `get_tree_page` | Page through the latest cached tree by node offset, for trees too large to return inline when the host cannot read the spill file. |
-| | `screenshot` | Bounded PNG or JPEG capture of the full desktop (`full_screen: true` or no target) or a raised and cropped target window (`window_id`, `pid`, `app_id`, `wm_class`, `title`, `raise_window`). |
+| | `screenshot` | Bounded PNG or JPEG capture of the full desktop (`full_screen: true` or no target), one display by compositor name (`output: "eDP-2"`, coordinates relative to that display), or a raised and cropped target window (`window_id`, `pid`, `app_id`, `wm_class`, `title`, `raise_window`). |
 | | `list_windows` | Compositor windows with `window_id`, title, `app_id`, `wm_class`, PID, focus state, client type (`wayland`/`x11`), bounds, and terminal TTY/process metadata. |
 | | `focused_window` | The window currently holding keyboard focus. |
 | | `list_apps` | Running desktop applications visible to the AT-SPI registry. |
@@ -174,6 +174,9 @@ The crate was extracted from [`codex-desktop-linux`](https://github.com/avifenes
 | | `type_text` | Literal text entry, optionally targeted at a window or terminal (`tty`, `terminal_pid`, `terminal_command`, `terminal_cwd`). |
 | **Semantic actions** | `perform_action` | Invoke any AT-SPI action exposed by an element (`Press`, `Activate`, `Toggle`, `Jump`, …); defaults to the primary action. |
 | | `set_value` | Write directly to a settable accessibility element (text fields, sliders, spinners). |
+| **Show & shell** | `annotate` | Draws a `circle`, `box`, `arrow`, `underline` or `note` on the screen to show the person something. Coordinates are pixels of the newest full-desktop screenshot. Marks fade after 20 seconds, take no input, and are drawn by the overlay, so they never appear in later screenshots. |
+| | `clear_annotations` | Removes every mark `annotate` drew. |
+| | `desktop_ops` | Desktop shell operations through a manifest backend (Ryoku's `ryoku agent`, or the binary named by `COMPUTER_USE_LINUX_DESKTOP_OPS`): launcher, volume, power profile, dock, wallpaper, virtual machines. `action: list` shows each operation with its access level. `read` and `change` run at once. `confirm` operations (lock, suspend, shutdown, install, remove) refuse until the call passes `confirm: true` after the person approves. |
 | **Window management** | `activate_window` | Focus a window by `window_id`, `pid`, `app_id`, `wm_class`, `title`, or terminal selectors. |
 | | `move_window` / `resize_window` | Reposition or resize a window in desktop coordinates (GNOME Shell extension and X11/EWMH backends). |
 | **Opt-in host tools** | `complete_interaction` | Parameter-free desktop completion notification (`notify-send`); registered only when `COMPUTER_USE_LINUX_NOTIFY_ON_COMPLETE=1`. |

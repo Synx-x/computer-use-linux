@@ -339,3 +339,53 @@ mod tests {
         assert_eq!(canvas, [30, 20, 10, 255]);
     }
 }
+
+fn stroke_path(pixmap: &mut Pixmap, scale: f32, path: &Path, width: f32, color: Color) {
+    let stroke = Stroke {
+        width,
+        line_cap: tiny_skia::LineCap::Round,
+        line_join: tiny_skia::LineJoin::Round,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(path, &solid(color), &stroke, Transform::from_scale(scale, scale), None);
+}
+
+/// Hand-drawn style ellipse that encloses the rectangle with a little margin.
+pub fn oval(pixmap: &mut Pixmap, scale: f32, (x, y, w, h): (f32, f32, f32, f32), width: f32, color: Color) {
+    let grow = 6.0;
+    if let Some(rect) = Rect::from_xywh(x - grow, y - grow, (w + 2.0 * grow).max(1.0), (h + 2.0 * grow).max(1.0)) {
+        if let Some(path) = PathBuilder::from_oval(rect) {
+            stroke_path(pixmap, scale, &path, width, color);
+        }
+    }
+}
+
+pub fn box_outline(pixmap: &mut Pixmap, scale: f32, (x, y, w, h): (f32, f32, f32, f32), width: f32, color: Color) {
+    if let Some(path) = rounded_rect(x, y, w.max(1.0), h.max(1.0), 4.0) {
+        stroke_path(pixmap, scale, &path, width, color);
+    }
+}
+
+pub fn line(pixmap: &mut Pixmap, scale: f32, from: (f32, f32), to: (f32, f32), width: f32, color: Color) {
+    let mut builder = PathBuilder::new();
+    builder.move_to(from.0, from.1);
+    builder.line_to(to.0, to.1);
+    if let Some(path) = builder.finish() {
+        stroke_path(pixmap, scale, &path, width, color);
+    }
+}
+
+/// A line from `from` to `to` with an open arrowhead at `to`.
+pub fn arrow(pixmap: &mut Pixmap, scale: f32, from: (f32, f32), to: (f32, f32), width: f32, color: Color) {
+    line(pixmap, scale, from, to, width, color);
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let len = dx.hypot(dy).max(1.0);
+    let (ux, uy) = (dx / len, dy / len);
+    let head = 16.0;
+    for side in [-1.0_f32, 1.0] {
+        let angle = 0.5 * side;
+        let (c, s) = (angle.cos(), angle.sin());
+        let (rx, ry) = (-(ux * c - uy * s), -(ux * s + uy * c));
+        line(pixmap, scale, to, (to.0 + rx * head, to.1 + ry * head), width, color);
+    }
+}

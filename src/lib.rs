@@ -6,6 +6,7 @@ mod atspi_tree_impl;
 mod cli;
 mod command_runner;
 mod cosmic_helper;
+mod desktop_ops;
 pub mod desktops;
 mod diagnostics_cache;
 #[path = "diagnostics.rs"]

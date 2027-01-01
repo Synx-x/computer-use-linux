@@ -705,11 +705,40 @@ const GRIM_TIMEOUT: Duration = Duration::from_secs(20);
 /// The frame is decoded once here and kept in `image`, so later crop and resize
 /// steps work on pixels directly.
 async fn capture_with_grim() -> Result<RawScreenshotCapture> {
+    capture_grim_output(None).await
+}
+
+/// Capture one named display through `grim -o`. The name comes from the
+/// compositor (`eDP-2`, `HDMI-A-1`); anything else is refused before a process
+/// spawns, so a model-supplied value can never become a grim option.
+pub(crate) async fn capture_output_raw(output: &str) -> Result<RawScreenshotCapture> {
+    validate_output_name(output)?;
+    capture_grim_output(Some(output)).await
+}
+
+fn validate_output_name(output: &str) -> Result<()> {
+    let valid = !output.is_empty()
+        && output.len() <= 64
+        && !output.starts_with('-')
+        && output
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | ' '));
+    if valid {
+        Ok(())
+    } else {
+        bail!("invalid output name {output:?}: use a name such as eDP-2 or HDMI-A-1")
+    }
+}
+
+async fn capture_grim_output(named: Option<&str>) -> Result<RawScreenshotCapture> {
     if is_native_x11_session() {
         bail!("not a Wayland session (grim needs WAYLAND_DISPLAY)");
     }
 
     let mut command = Command::new("grim");
+    if let Some(name) = named {
+        command.args(["-o", name]);
+    }
     command
         .args(["-t", "ppm", "-"])
         .stdin(Stdio::null())
@@ -741,7 +770,7 @@ async fn capture_with_grim() -> Result<RawScreenshotCapture> {
     Ok(RawScreenshotCapture {
         mime_type: "image/png".to_string(),
         bytes: Vec::new(),
-        source: "grim".to_string(),
+        source: if named.is_some() { "grim-output" } else { "grim" }.to_string(),
         width: img.width(),
         height: img.height(),
         image: Some(Arc::new(img)),
@@ -1185,6 +1214,16 @@ fn unique_suffix() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn output_names_reject_grim_options_and_shell_characters() {
+        for good in ["eDP-2", "HDMI-A-1", "DP-3", "Virtual-1"] {
+            assert!(validate_output_name(good).is_ok(), "{good}");
+        }
+        for bad in ["", "-o", "--help", "eDP-2; rm -rf ~", "a/b", "$(x)", &"x".repeat(65)] {
+            assert!(validate_output_name(bad).is_err(), "{bad}");
+        }
+    }
+
     use super::*;
 
     fn test_path(name: &str) -> PathBuf {

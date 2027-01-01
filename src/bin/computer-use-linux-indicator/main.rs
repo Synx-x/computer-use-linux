@@ -84,6 +84,11 @@ const SETTLE: f32 = 2.0;
 const KEYS_SHOWN: f32 = 2.2;
 const EXIT_AFTER_IDLE: Duration = Duration::from_secs(600);
 const EDGE: u32 = 26;
+/// How long a mark stays, and how long its fade-out takes.
+const NOTE_TTL: Duration = Duration::from_secs(20);
+const NOTE_FADE: f32 = 1.5;
+/// Marks on screen at once; an older one is dropped for a newer.
+const NOTES_MAX: usize = 12;
 const PILL_SIZE: (u32, u32) = (560, 56);
 const PILL_TOP: i32 = 34;
 const BUBBLE_SIZE: (u32, u32) = (460, 48);
@@ -128,6 +133,8 @@ enum Kind {
     Pill,
     Bubble,
     Edge(EdgeKind),
+    /// Full-output layer for marks the agent draws to show the person something.
+    Notes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -254,6 +261,13 @@ enum Keyboard {
     Text(String),
 }
 
+struct LiveNote {
+    note: computer_use_linux::indicator::Note,
+    /// Desktop rectangle in logical pixels, from the note's screenshot space.
+    rect: Rect,
+    at: Instant,
+}
+
 struct App {
     registry: RegistryState,
     outputs: OutputState,
@@ -284,6 +298,7 @@ struct App {
     capture_lock: File,
     watching_hold: bool,
     sprite: Option<(u64, Pixmap)>,
+    notes: Vec<LiveNote>,
     animating: bool,
     exit: bool,
 }
@@ -419,6 +434,12 @@ impl App {
     }
 
     fn on_event(&mut self, event: IndicatorEvent, qh: &QueueHandle<Self>) {
+        if event.clear_notes {
+            self.notes.clear();
+        }
+        if let Some(note) = event.note {
+            self.add_note(note);
+        }
         self.agent = event.agent;
         self.tool = event.tool;
         self.last_action = Instant::now();
@@ -445,6 +466,40 @@ impl App {
         self.sync_panels(qh);
         self.render_all(qh);
         self.ensure_animation();
+    }
+
+    fn add_note(&mut self, note: computer_use_linux::indicator::Note) {
+        let space = Some(note.space);
+        let top_left = self.logical_point((note.x, note.y), space);
+        let bottom_right = self.logical_point((note.x + note.w, note.y + note.h), space);
+        let rect = Rect {
+            x: top_left.0,
+            y: top_left.1,
+            w: (bottom_right.0 - top_left.0).max(1.0),
+            h: (bottom_right.1 - top_left.1).max(1.0),
+        };
+        if self.notes.len() >= NOTES_MAX {
+            self.notes.remove(0);
+        }
+        self.notes.push(LiveNote { note, rect, at: Instant::now() });
+    }
+
+    fn ensure_notes(&mut self, qh: &QueueHandle<Self>) {
+        if self.notes.is_empty() {
+            self.panels.retain(|panel| panel.kind != Kind::Notes);
+            return;
+        }
+        for (output, _) in self.output_rects() {
+            if self
+                .panels
+                .iter()
+                .any(|panel| panel.output == output && panel.kind == Kind::Notes)
+            {
+                continue;
+            }
+            let anchor = Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT;
+            self.create_panel(qh, Kind::Notes, &output, anchor, (0, 0), (0, 0));
+        }
     }
 
     fn show(&mut self, _qh: &QueueHandle<Self>) {
@@ -599,6 +654,7 @@ impl App {
             return;
         }
         self.ensure_edges(qh);
+        self.ensure_notes(qh);
         let half = CURSOR_SIZE / 2.0;
         let cursor = self.cursor_position();
         match cursor {
@@ -656,12 +712,16 @@ impl App {
         {
             self.keyboard = None;
         }
+        self.notes.retain(|live| live.at.elapsed() < NOTE_TTL);
         match self.fading {
             Some(at) if at.elapsed().as_secs_f32() > FADE_OUT => {
                 self.hide();
                 return;
             }
-            None if self.visible() && self.last_action.elapsed() > IDLE_BEFORE_FADE => {
+            None if self.visible()
+                && self.notes.is_empty()
+                && self.last_action.elapsed() > IDLE_BEFORE_FADE =>
+            {
                 self.fading = Some(Instant::now());
             }
             _ => {}
@@ -795,6 +855,19 @@ impl App {
                 }
             }
             Kind::Edge(_) => {}
+            Kind::Notes => {
+                for live in &self.notes {
+                    (
+                        live.note.kind.as_str(),
+                        live.note.text.as_deref(),
+                        (live.rect.x as i32, live.rect.y as i32),
+                        (live.rect.w as i32, live.rect.h as i32),
+                        (note_alpha(live.at) * 20.0) as u32,
+                    )
+                        .hash(&mut signature);
+                }
+                self.fonts.get().is_some().hash(&mut signature);
+            }
         }
         let signature = signature.finish();
         if self.panels[index].drawn == Some(signature) {
@@ -831,6 +904,7 @@ impl App {
                 }
             }
             Kind::Edge(edge) => draw::edge_glow(&mut pixmap, edge.edge(), color, alpha),
+            Kind::Notes => self.draw_notes(&mut pixmap, scale, (rect.x, rect.y), size, color),
             Kind::Pill => self.draw_pill(&mut pixmap, scale, size, color, alpha, breath),
             Kind::Bubble => {
                 self.draw_bubble(&mut pixmap, scale, color, alpha * keyboard_alpha, blink)
@@ -856,6 +930,72 @@ impl App {
         if buffer.attach_to(surface).is_ok() {
             panel.layer.commit();
             panel.drawn = Some(signature);
+        }
+    }
+
+    /// Draws every live mark that falls on this output.
+    fn draw_notes(
+        &self,
+        pixmap: &mut Pixmap,
+        scale: f32,
+        origin: (f32, f32),
+        size: (u32, u32),
+        color: Color,
+    ) {
+        let output = Rect { x: origin.0, y: origin.1, w: size.0 as f32, h: size.1 as f32 };
+        for live in &self.notes {
+            let target = live.rect;
+            let mid = (target.x + target.w / 2.0, target.y + target.h / 2.0);
+            if !output.contains(mid) && output.distance(mid) > 200.0 {
+                continue;
+            }
+            let alpha = note_alpha(live.at);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let ink = draw::with_alpha(color, alpha);
+            let (x, y) = (target.x - origin.0, target.y - origin.1);
+            let (w, h) = (target.w, target.h);
+            let mut label_at = (x, y + h + 10.0);
+            match live.note.kind.as_str() {
+                "circle" => draw::oval(pixmap, scale, (x, y, w, h), 4.0, ink),
+                "box" => draw::box_outline(pixmap, scale, (x, y, w, h), 3.5, ink),
+                "underline" => {
+                    draw::line(pixmap, scale, (x, y + h + 3.0), (x + w, y + h + 3.0), 4.0, ink);
+                    label_at = (x, y + h + 14.0);
+                }
+                "arrow" => {
+                    let tip = (x, y);
+                    draw::arrow(pixmap, scale, (x - 70.0, y - 70.0), tip, 4.0, ink);
+                    label_at = (x - 70.0, y - 104.0);
+                }
+                // A bare note sits beside the target rather than on it.
+                _ => label_at = (x + w + 12.0, y),
+            }
+            if let (Some(text), Some(fonts)) = (live.note.text.as_deref(), self.fonts.get()) {
+                let (pad, font_size) = (9.0, 15.0);
+                let (ascent, line) = font::line_metrics(&fonts.regular, font_size);
+                let text_w = font::measure(&fonts.regular, font_size, text);
+                let (bw, bh) = (text_w + 2.0 * pad, line + 2.0 * pad);
+                let bx = label_at.0.clamp(4.0, (size.0 as f32 - bw - 4.0).max(4.0));
+                let by = label_at.1.clamp(4.0, (size.1 as f32 - bh - 4.0).max(4.0));
+                draw::fill_rounded(
+                    pixmap,
+                    scale,
+                    (bx, by, bw, bh),
+                    8.0,
+                    Color::from_rgba(0.05, 0.05, 0.07, 0.86 * alpha).unwrap_or(Color::BLACK),
+                );
+                draw::stroke_rounded(pixmap, scale, (bx, by, bw, bh), 8.0, 1.5, ink);
+                font::draw(
+                    pixmap,
+                    &fonts.regular,
+                    font_size * scale,
+                    ((bx + pad) * scale, (by + pad + ascent) * scale),
+                    text,
+                    white(alpha),
+                );
+            }
         }
     }
 
@@ -1058,6 +1198,14 @@ impl App {
             .iter()
             .position(|panel| panel.layer.wl_surface() == surface)
     }
+}
+
+/// 0..1 visibility of a mark: quick fade in, held, then a fade out at the end.
+fn note_alpha(at: Instant) -> f32 {
+    let age = at.elapsed().as_secs_f32();
+    let fade_in = (age / 0.15).min(1.0);
+    let fade_out = ((NOTE_TTL.as_secs_f32() - age) / NOTE_FADE).clamp(0.0, 1.0);
+    fade_in * fade_out
 }
 
 fn bounding_box(rects: &[Rect]) -> Option<Rect> {
@@ -1366,6 +1514,7 @@ fn run_layer_shell() -> Result<(), String> {
         capture_lock,
         watching_hold: false,
         sprite: None,
+        notes: Vec::new(),
         animating: false,
         exit: false,
     };
