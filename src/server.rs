@@ -203,6 +203,23 @@ pub struct ComputerUseLinux {
     /// it.
     diagnostics: Arc<DiagnosticsCache<DoctorReport>>,
     accessibility_check: AccessibilityCheck,
+    /// Keys and buttons held by `input_down`, released by deadline or `input_up`.
+    holds: Arc<crate::hold::HoldRegistry>,
+}
+
+/// After an `act` batch, the longest automatic wait for the window to stop
+/// changing, and the gap between the frames it compares.
+const ACT_AUTO_SETTLE_MAX_MS: u64 = 1_500;
+const ACT_AUTO_SETTLE_POLL_MS: u64 = 100;
+/// Default `observe` mode for `act` when the caller names none, such as
+/// `text` for a model that reads images slowly.
+const ACT_OBSERVE_ENV: &str = "COMPUTER_USE_LINUX_ACT_OBSERVE";
+
+fn act_default_observe() -> Option<String> {
+    env::var(ACT_OBSERVE_ENV)
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| matches!(value.as_str(), "delta" | "full" | "none" | "text"))
 }
 
 /// A numbered target a look returned. An AT-SPI mark is pressed through its
@@ -220,6 +237,10 @@ struct ActMark {
     x: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     y: Option<u32>,
+    /// Other text on the same row, so one of several identical buttons can be
+    /// told apart by the label beside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row: Option<String>,
 }
 
 /// The live check get_app_state compares a cached report's
@@ -1153,7 +1174,7 @@ impl ComputerUseLinux {
 
     #[tool(
         name = "act",
-        description = "Act and verify in one call. Look first with steps=[] and observe=\"full\". Then batch a whole sub-task, such as [click menu, click_text \"Save\"], and read steps[].ok and window.title. Coordinates are window-relative: image pixels / image.scale + image.crop origin. wait {ms} is a cap that ends when the window goes quiet. click_text clicks a visible label, pressing a button through the accessibility tree when it can. Enforced: a batch returns only the changed area, expects a change, and after a failed check input is refused until you look again. Optional: marks=true on a look numbers targets for click {mark: N}, and zoom {x,y,width,height} returns one region at full resolution.",
+        description = "Act and verify in one call. Look first with steps=[]. Then batch a whole sub-task, such as [click menu, click_text \"Save\"], and read steps[].ok and window.title. Coordinates are window-relative: image pixels / image.scale + image.crop origin. wait {ms} is a cap that ends when the window goes quiet. click_text clicks a visible label, pressing a button through the accessibility tree when it can. Enforced: a batch returns only the changed area, expects a change, and after a failed check input is refused until you look again. Optional: marks=true on a look numbers targets for click {mark: N}, and zoom {x,y,width,height} returns one region at full resolution. observe=\"text\" returns no image (the default when the server sets COMPUTER_USE_LINUX_ACT_OBSERVE=text; pass observe=\"full\" to see the picture): a look lists the window's buttons and text lines as numbered marks, and a batch lists the text lines in the changed area; click one with click {mark: N}. Click by mark number, not by guessed coordinates. Use it unless the screen has little text, such as a game or a canvas. A batch waits by itself until the window stops changing (settled_ms), so it needs no wait step after a click.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1207,8 +1228,10 @@ impl ComputerUseLinux {
         // The agent earns a full image with a pure look or right after a failed check.
         let requested = params
             .observe
-            .as_deref()
-            .unwrap_or("delta")
+            .clone()
+            .or_else(act_default_observe)
+            // A look exists to see the window, so it returns the whole of it.
+            .unwrap_or_else(|| if is_look { "full" } else { "delta" }.to_string())
             .to_ascii_lowercase();
         let (observe, observe_note) = if requested == "full" && !is_look && prior_failure.is_none()
         {
@@ -1219,7 +1242,11 @@ impl ComputerUseLinux {
         } else {
             (requested.clone(), None)
         };
-        let wants_marks = is_look && params.marks.unwrap_or(false);
+        let text_mode = observe == "text";
+        let wants_marks = is_look
+            && (params.marks.unwrap_or(false)
+                || text_mode
+                || (observe != "none" && act_default_observe().as_deref() == Some("text")));
         let needs_frames = observe != "none" || expect.is_some() || wants_marks;
 
         // Focus once up front so the before-frame shows the window on top.
@@ -1291,9 +1318,32 @@ impl ComputerUseLinux {
 
         let settle = params.settle_ms.unwrap_or(150).min(5_000);
         let (mut changed, mut region, mut frame_after) = (None, None, None);
+        let mut settled_ms = None;
         if needs_frames {
             tokio::time::sleep(Duration::from_millis(settle)).await;
-            if let Ok(after) = self.capture_window_frame(&window).await {
+            let mut captured = self.capture_window_frame(&window).await.ok();
+            // Without an explicit settle_ms, keep capturing until two frames in
+            // a row match, so the result shows the finished screen and the
+            // agent needs no wait step of its own.
+            if params.settle_ms.is_none() {
+                let started = std::time::Instant::now();
+                while started.elapsed() < Duration::from_millis(ACT_AUTO_SETTLE_MAX_MS) {
+                    let Some(previous) = captured.as_ref() else {
+                        break;
+                    };
+                    tokio::time::sleep(Duration::from_millis(ACT_AUTO_SETTLE_POLL_MS)).await;
+                    let Ok(next) = self.capture_window_frame(&window).await else {
+                        break;
+                    };
+                    let quiet = Self::is_quiet(previous, &next, mask.as_deref());
+                    captured = Some(next);
+                    if quiet {
+                        break;
+                    }
+                }
+                settled_ms = Some(settle + started.elapsed().as_millis() as u64);
+            }
+            if let Some(after) = captured {
                 if let Some(before) = before.as_ref() {
                     region = crate::act::changed_region_masked(before, &after, mask.as_deref())
                         // On an animated page, stray tiles outside the mask are noise.
@@ -1348,6 +1398,7 @@ impl ComputerUseLinux {
             });
             let crop = match (observe.as_str(), region) {
                 _ if zoom.is_some() => zoom,
+                ("text", _) => None,
                 ("full", _) => Some((0, 0, w, h)),
                 ("delta", Some(r)) => Some(crate::act::padded(r, w, h)),
                 _ => None,
@@ -1412,9 +1463,23 @@ impl ComputerUseLinux {
         // text read from the screen. Only a look computes them, since OCR of a
         // whole window costs about a second.
         let mut marks_view = serde_json::Value::Null;
-        if is_look && params.marks.unwrap_or(false) {
+        let text_area = match (is_look || navigated, region, frame_after.as_ref()) {
+            (true, _, Some(after)) => Some((0, 0, after.width(), after.height())),
+            (false, Some(r), Some(after)) => {
+                Some(crate::act::padded(r, after.width(), after.height()))
+            }
+            _ => None,
+        };
+        if wants_marks || (text_mode && !is_look) {
             let mut marks = Vec::new();
-            for (name, object_ref, action) in self.pressable_nodes(&window).await {
+            // The pressable controls describe the whole window, so list them
+            // for a look or a new page, not for a small change.
+            let pressables = if is_look || navigated {
+                self.pressable_nodes(&window).await
+            } else {
+                Vec::new()
+            };
+            for (name, object_ref, action) in pressables {
                 if marks
                     .iter()
                     .any(|m: &ActMark| m.text == name && m.source == "accessibility")
@@ -1429,12 +1494,11 @@ impl ComputerUseLinux {
                     action: Some(action),
                     x: None,
                     y: None,
+                    row: None,
                 });
             }
-            if let Some(after) = frame_after.as_ref() {
-                if let Ok(lines) =
-                    crate::act::ocr_lines(after, (0, 0, after.width(), after.height()))
-                {
+            if let (Some(after), Some(area)) = (frame_after.as_ref(), text_area) {
+                if let Ok(lines) = crate::act::ocr_lines(after, area) {
                     for line in lines {
                         marks.push(ActMark {
                             mark: marks.len() as u32 + 1,
@@ -1444,8 +1508,26 @@ impl ComputerUseLinux {
                             action: None,
                             x: Some(line.x),
                             y: Some(line.y),
+                            row: None,
                         });
                     }
+                }
+            }
+            let rows: Vec<(u32, u32, String)> = marks
+                .iter()
+                .filter_map(|m| Some((m.x?, m.y?, m.text.clone())))
+                .collect();
+            for m in marks.iter_mut() {
+                let (Some(mx), Some(my)) = (m.x, m.y) else {
+                    continue;
+                };
+                let beside: Vec<&str> = rows
+                    .iter()
+                    .filter(|(x, y, _)| y.abs_diff(my) <= 14 && *x != mx)
+                    .map(|(_, _, t)| t.as_str())
+                    .collect();
+                if !beside.is_empty() {
+                    m.row = Some(beside.join(" | "));
                 }
             }
             marks_view = serde_json::json!(marks);
@@ -1455,6 +1537,7 @@ impl ComputerUseLinux {
         }
         let summary = serde_json::json!({
             "marks": marks_view,
+            "settled_ms": settled_ms,
             "ok": all_ok && expect_passed != Some(false),
             "steps": step_results,
             "changed": changed,
@@ -1671,7 +1754,10 @@ impl ComputerUseLinux {
                 }
             };
             owner_target = focus_owner_target(focus.as_ref(), params.pid, params.window_id);
-            if focus.as_ref().is_some_and(|focus| !focus.was_already_focused) {
+            if focus
+                .as_ref()
+                .is_some_and(|focus| !focus.was_already_focused)
+            {
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
             // Window-relative coordinates: translate by the window's top-left so
@@ -1844,6 +1930,22 @@ impl ComputerUseLinux {
                         "AT-SPI coordinate clicks require a KWin Wayland window backend; the focused window uses a different backend",
                         received,
                     );
+                } else if element_bounds_unsafe_as_screen_point(
+                    std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+                ) {
+                    // Native Wayland apps report AT-SPI bounds relative to their window or a
+                    // parent widget, not the screen. Clicking that "centre" as a screen point
+                    // lands wherever that offset happens to be, often in another window.
+                    return Json(ActionOutput {
+                        ok: false,
+                        implemented: true,
+                        action: "click".to_string(),
+                        message: format!(
+                            "Element {} has no AT-SPI action, and on this Wayland compositor its bounds are window-relative, so a coordinate click could land in another window. Click its position from a screenshot instead (x/y, or relative=true with window_id).",
+                            node.index
+                        ),
+                        received,
+                    });
                 } else {
                     (center.0, center.1, None)
                 }
@@ -2286,7 +2388,10 @@ impl ComputerUseLinux {
                 }
             };
             owner_target = focus_owner_target(focus.as_ref(), params.pid, params.window_id);
-            if focus.as_ref().is_some_and(|focus| !focus.was_already_focused) {
+            if focus
+                .as_ref()
+                .is_some_and(|focus| !focus.was_already_focused)
+            {
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
             if params.relative == Some(true) {
@@ -3436,6 +3541,176 @@ impl ComputerUseLinux {
     }
 
     #[tool(
+        name = "input_down",
+        description = "Press and hold one key or pointer button, for drag-free holds such as Shift-click or a long press. Give exactly one of key (a single key or modifier in press_key grammar, no '+' chords) or button (left, right, middle). The hold always ends: by input_up, by release_all, or at hold_ms (default and maximum 1000 ms). A detached watchdog process sends the release at the deadline even if this server is killed. Holding the same input again restarts its deadline.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn input_down(&self, Parameters(params): Parameters<HoldParams>) -> Json<HoldOutput> {
+        let input = match params.hold_input() {
+            Ok(input) => input,
+            Err(message) => return Json(HoldOutput::failed("input_down", message, &self.holds)),
+        };
+        let hold_ms = crate::hold::clamp_hold_ms(params.hold_ms);
+        let support = match ydotool::ensure_supported_async().await {
+            Ok(support) => support,
+            Err(message) => return Json(HoldOutput::failed("input_down", message, &self.holds)),
+        };
+        let socket = ydotool::socket_path_for_command()
+            .ok()
+            .map(|path| path.display().to_string());
+        // Start the watchdog before the press, so a crash right after the
+        // press still releases it.
+        let watchdog =
+            crate::hold::spawn_watchdog(&support.executable, socket.as_deref(), &input, hold_ms)
+                .ok();
+        let _guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        if let Err(message) = run_ydotool(&input.down_args()).await {
+            if let Some(pid) = watchdog {
+                crate::hold::stop_watchdog(pid);
+            }
+            return Json(HoldOutput::failed("input_down", message, &self.holds));
+        }
+        let (generation, replaced) = self.holds.insert(input.clone(), hold_ms, watchdog);
+        if let Some(pid) = replaced {
+            crate::hold::stop_watchdog(pid);
+        }
+        let holds = Arc::clone(&self.holds);
+        let deadline_input = input.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(hold_ms)).await;
+            if let Some(held) = holds.take(&deadline_input, Some(generation)) {
+                let _ = run_ydotool(&held.input.up_args()).await;
+                if let Some(pid) = held.watchdog {
+                    crate::hold::stop_watchdog(pid);
+                }
+            }
+        });
+        let mut output = HoldOutput::ok(
+            "input_down",
+            format!("Holding {} for at most {hold_ms} ms.", input.label()),
+            &self.holds,
+        );
+        output.hold_ms = Some(hold_ms);
+        output.watchdog = watchdog.is_some();
+        Json(output)
+    }
+
+    #[tool(
+        name = "input_up",
+        description = "Release one key or pointer button held by input_down. Give the same key or button. Releasing an input that is not held still sends the release event, which is harmless.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn input_up(&self, Parameters(params): Parameters<HoldParams>) -> Json<HoldOutput> {
+        let input = match params.hold_input() {
+            Ok(input) => input,
+            Err(message) => return Json(HoldOutput::failed("input_up", message, &self.holds)),
+        };
+        let held = self.holds.take(&input, None);
+        let _guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        let result = run_ydotool(&input.up_args()).await;
+        if let Some(pid) = held.as_ref().and_then(|held| held.watchdog) {
+            crate::hold::stop_watchdog(pid);
+        }
+        match result {
+            Ok(_) => Json(HoldOutput::ok(
+                "input_up",
+                if held.is_some() {
+                    format!("Released {}.", input.label())
+                } else {
+                    format!("{} was not held; sent the release anyway.", input.label())
+                },
+                &self.holds,
+            )),
+            Err(message) => Json(HoldOutput::failed("input_up", message, &self.holds)),
+        }
+    }
+
+    #[tool(
+        name = "release_all",
+        description = "Release every key and pointer button held by input_down, at once. Use it to stop automation or recover from an error.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn release_all(&self) -> Json<HoldOutput> {
+        let released = release_all_holds(&self.holds).await;
+        Json(HoldOutput::ok(
+            "release_all",
+            format!("Released {released} held input(s)."),
+            &self.holds,
+        ))
+    }
+
+    #[tool(
+        name = "pointer_position",
+        description = "Read the pointer position in desktop coordinates, so a caller can confirm a move landed. Supported on Hyprland (hyprctl cursorpos).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn pointer_position(&self) -> Json<PointerPositionOutput> {
+        match tokio::task::spawn_blocking(crate::hold::hyprland_pointer_position)
+            .await
+            .ok()
+            .flatten()
+        {
+            Some((x, y)) => Json(PointerPositionOutput {
+                ok: true,
+                x: Some(x),
+                y: Some(y),
+                source: "hyprctl cursorpos".into(),
+            }),
+            None => Json(PointerPositionOutput {
+                ok: false,
+                x: None,
+                y: None,
+                source: "unavailable: pointer readback needs Hyprland".into(),
+            }),
+        }
+    }
+
+    #[tool(
+        name = "move_pointer",
+        description = "Move the pointer to absolute desktop coordinates without clicking, for hover menus and tooltips. Uses the same desktop coordinate pixels as click.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn move_pointer(
+        &self,
+        Parameters(params): Parameters<MovePointerParams>,
+    ) -> Json<HoldOutput> {
+        let _guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        match run_ydotool(&absolute_mousemove_args(params.x, params.y)).await {
+            Ok(_) => Json(HoldOutput::ok(
+                "move_pointer",
+                format!("Moved the pointer to {}, {}.", params.x, params.y),
+                &self.holds,
+            )),
+            Err(message) => Json(HoldOutput::failed("move_pointer", message, &self.holds)),
+        }
+    }
+
+    #[tool(
         name = "move_window",
         output_schema = rmcp::handler::server::tool::schema_for_output::<WindowGeometryToolOutput>(),
         description = "Move a window to a new desktop position (frame top-left in desktop coordinates). Useful to recover windows that are partially off-screen. Works through the computer-use-linux GNOME Shell extension or a generic X11/EWMH window manager (wmctrl). Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
@@ -3781,6 +4056,7 @@ async fn execute_shell(params: RunShellParams) -> RunShellOutput {
 pub async fn serve_mcp() -> Result<()> {
     let server = ComputerUseLinux::default();
     let indicator = Arc::clone(&server.indicator);
+    let holds = Arc::clone(&server.holds);
     let tree_spiller = Arc::clone(&server.tree_spiller);
     tree_spiller.sweep();
     let running = server.serve(rmcp::transport::stdio()).await?;
@@ -3793,6 +4069,8 @@ pub async fn serve_mcp() -> Result<()> {
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let signal = tokio::select! {
         result = running.waiting() => {
+            // The client is gone: release anything still held before exiting.
+            release_all_holds(&holds).await;
             tree_spiller.remove_current();
             result?;
             return Ok(());
@@ -3800,6 +4078,7 @@ pub async fn serve_mcp() -> Result<()> {
         _ = terminate.recv() => libc::SIGTERM,
         _ = interrupt.recv() => libc::SIGINT,
     };
+    release_all_holds(&holds).await;
     tree_spiller.remove_current();
     // Exit now: returning would wait forever for the stdin reader thread.
     std::process::exit(128 + signal);
@@ -4671,13 +4950,15 @@ struct ActParams {
     /// Steps run in order; the batch stops at the first failure.
     steps: Vec<ActStep>,
     /// What to return after the steps: "delta" (default) crops only the
-    /// changed area, "full" returns the whole window, "none" returns no image.
+    /// changed area, "full" returns the whole window, "none" returns no image,
+    /// "text" returns numbered text and button marks instead of an image.
     #[serde(default)]
     observe: Option<String>,
     /// Optional prediction checked after the steps: "change" or "no_change".
     #[serde(default)]
     expect: Option<String>,
-    /// Wait before the after-capture, in ms (default 150, max 5000).
+    /// Wait before the after-capture, in ms (max 5000). Unset, the batch
+    /// waits 150 ms and then until the window stops changing, up to 1.5 s.
     #[serde(default)]
     settle_ms: Option<u64>,
     /// With steps=[]: also list numbered targets (buttons from the
@@ -4979,6 +5260,98 @@ struct DragParams {
     capture: PostActionCaptureParams,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct HoldParams {
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    button: Option<String>,
+    /// Hold duration in ms for input_down. Default and maximum 1000.
+    #[serde(default)]
+    hold_ms: Option<u64>,
+}
+
+impl HoldParams {
+    fn hold_input(&self) -> std::result::Result<crate::hold::HoldInput, String> {
+        match (self.key.as_deref(), self.button.as_deref()) {
+            (Some(key), None) => {
+                if key.contains('+') {
+                    return Err("Hold one key at a time: no '+' chords. Hold each modifier with its own input_down.".into());
+                }
+                match key_chord(key) {
+                    Some((modifiers, code)) if modifiers.is_empty() => Ok(crate::hold::HoldInput::Key(code)),
+                    _ => Err("Unsupported key. Use press_key grammar for one key, such as Shift, Ctrl, a or Enter.".into()),
+                }
+            }
+            (None, Some(button)) => crate::hold::HoldButton::from_name(button)
+                .map(crate::hold::HoldInput::Button)
+                .ok_or_else(|| "Unsupported button. Use left, right or middle.".into()),
+            _ => Err("Give exactly one of key or button.".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+struct HoldOutput {
+    ok: bool,
+    action: String,
+    message: String,
+    /// Inputs still held after this call.
+    held: Vec<String>,
+    hold_ms: Option<u64>,
+    /// Whether a detached watchdog guards this hold.
+    watchdog: bool,
+}
+
+impl HoldOutput {
+    fn ok(action: &str, message: String, holds: &crate::hold::HoldRegistry) -> Self {
+        Self {
+            ok: true,
+            action: action.into(),
+            message,
+            held: holds.labels(),
+            hold_ms: None,
+            watchdog: false,
+        }
+    }
+    fn failed(action: &str, message: String, holds: &crate::hold::HoldRegistry) -> Self {
+        Self {
+            ok: false,
+            action: action.into(),
+            message,
+            held: holds.labels(),
+            hold_ms: None,
+            watchdog: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct MovePointerParams {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+struct PointerPositionOutput {
+    ok: bool,
+    x: Option<i32>,
+    y: Option<i32>,
+    source: String,
+}
+
+async fn release_all_holds(holds: &crate::hold::HoldRegistry) -> usize {
+    let held = holds.take_all();
+    let count = held.len();
+    for entry in held {
+        let _ = run_ydotool(&entry.input.up_args()).await;
+        if let Some(pid) = entry.watchdog {
+            crate::hold::stop_watchdog(pid);
+        }
+    }
+    count
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 struct PressKeyParams {
     key: String,
@@ -5231,13 +5604,29 @@ impl ComputerUseLinux {
     /// name, object ref and action. Dotted names such as "default.activate"
     /// are app-level actions, not a press.
     async fn pressable_nodes(&self, window: &WindowInfo) -> Vec<(String, String, String)> {
-        let Ok(nodes) = crate::atspi_tree::snapshot_tree(None, window.pid, 600, 40).await else {
+        // Without a pid match the snapshot falls back to every app on the
+        // desktop, which would offer another window's buttons as marks.
+        let Ok(snapshot) = crate::atspi_tree::snapshot_accessibility_tree(
+            None,
+            window.pid,
+            window.title.as_deref(),
+            600,
+            40,
+        )
+        .await
+        else {
             return Vec::new();
         };
-        nodes
+        if window.pid.is_none() || snapshot.root_pid != window.pid {
+            return Vec::new();
+        }
+        snapshot
+            .nodes
             .into_iter()
             .filter(|n| {
-                n.states.iter().any(|s| s == "showing") && n.states.iter().any(|s| s == "sensitive")
+                ["showing", "visible", "sensitive"]
+                    .iter()
+                    .all(|want| n.states.iter().any(|s| s == want))
             })
             .filter_map(|n| {
                 let name = n.name.clone()?.trim().to_string();
@@ -5413,10 +5802,19 @@ impl ComputerUseLinux {
                     w,
                     h,
                 );
-                let target = match crate::act::find_text(&frame, region, &mark.text) {
+                let mut target = match crate::act::find_text(&frame, region, &mark.text) {
                     Ok(found) => found.into_iter().next(),
                     Err(e) => return (label, Err(format!("text check failed: {e:#}"))),
                 };
+                // The label may have moved (a menu still sliding in). A label
+                // that is unique in the whole window is still the same target.
+                if target.is_none() {
+                    if let Ok(found) = crate::act::find_text(&frame, (0, 0, w, h), &mark.text) {
+                        if found.len() == 1 {
+                            target = found.into_iter().next();
+                        }
+                    }
+                }
                 let Some(target) = target else {
                     return (
                         label,
@@ -9981,6 +10379,13 @@ fn window_backend<'a>(windows: impl Iterator<Item = &'a WindowInfo>) -> String {
         .unwrap_or_else(|| UNAVAILABLE_BACKEND.to_string())
 }
 
+/// Whether an action-less element's AT-SPI bounds centre must not be clicked as a
+/// screen point. Off KWin (handled by its own mapping), native Wayland clients
+/// report bounds relative to their window, never in screen space.
+fn element_bounds_unsafe_as_screen_point(session_type: Option<&str>) -> bool {
+    session_type.is_some_and(|session| session.eq_ignore_ascii_case("wayland"))
+}
+
 fn absolute_mousemove_args(x: i32, y: i32) -> Vec<String> {
     vec![
         "mousemove".to_string(),
@@ -11510,6 +11915,18 @@ fn looks_like_desktop_app(name: &str, command: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn element_bounds_are_never_screen_points_on_wayland() {
+        assert!(super::element_bounds_unsafe_as_screen_point(Some(
+            "wayland"
+        )));
+        assert!(super::element_bounds_unsafe_as_screen_point(Some(
+            "Wayland"
+        )));
+        assert!(!super::element_bounds_unsafe_as_screen_point(Some("x11")));
+        assert!(!super::element_bounds_unsafe_as_screen_point(None));
+    }
+
     use super::*;
     use crate::atspi_tree::{AccessibilityAction, Bounds};
     use crate::windows::{WindowBounds, GNOME_SHELL_EXTENSION_BACKEND, NIRI_BACKEND};

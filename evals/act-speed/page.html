@@ -1,0 +1,62 @@
+<!doctype html><html><head><meta charset="utf-8"><title>CUL Eval</title>
+<style>
+body{font:18px system-ui,sans-serif;margin:0;background:#f4f5f7;color:#1d2330}
+header{background:#24324a;color:#fff;padding:12px 20px;font-size:20px}
+main{position:relative;height:calc(100vh - 52px)}
+button{font:inherit;padding:10px 18px;border-radius:6px;border:1px solid #8892a6;background:#fff;cursor:pointer}
+.pos{position:absolute}
+.panel{background:#fff;border:1px solid #cdd3de;border-radius:8px;padding:18px;margin:24px;max-width:640px}
+.spin{width:40px;height:40px;border:5px solid #ccd;border-top-color:#36c;border-radius:50%;animation:r 0.8s linear infinite}
+@keyframes r{to{transform:rotate(360deg)}}
+.row{display:flex;justify-content:space-between;padding:8px;border-bottom:1px solid #e3e6ec}
+.fade{animation:f .7s ease-out}@keyframes f{from{opacity:0;transform:translateY(40px)}to{opacity:1}}
+label{display:block;margin:10px 0}
+input[type=text]{font:inherit;padding:6px;width:320px}
+.menu{position:absolute;background:#fff;border:1px solid #99a;box-shadow:0 4px 12px #0003;min-width:200px}
+.menu div{padding:10px 16px;cursor:pointer}.menu div:hover{background:#e8eefc}
+#done{font-size:28px;color:#185c2c;margin:30px}
+</style></head><body><header id="h">Task</header><main id="m"></main>
+<script>
+const m=document.getElementById('m'),task=location.hash.slice(1)||'targets',run=new URLSearchParams(location.search).get('run')||'x';
+let wrong=0,t0=null;
+function log(ev,extra={}){fetch('/log',{method:'POST',body:JSON.stringify({run,task,ev,wrong,t:Date.now(),...extra})})}
+function done(msg){log('done',{ms:Date.now()-(t0||Date.now())});m.innerHTML='<div id="done">Task complete: '+msg+'</div>';document.title='CUL Eval done'}
+document.addEventListener('click',e=>{if(!t0){t0=Date.now();log('start')} if(e.target.dataset.ok!=='1'&&e.target.tagName==='BUTTON'){wrong++;log('wrong',{label:e.target.textContent})}},true);
+function rnd(n){return Math.floor(Math.random()*n)}
+const H=document.getElementById('h');
+if(task==='targets'){
+  H.textContent='Click the button labeled "Target" each time it appears (8 times).';
+  let left=8;
+  const decoys=['Cancel','Help','Back','Skip','Later','Close'];
+  function round(){
+    m.innerHTML='';const W=m.clientWidth-200,Hh=m.clientHeight-80,used=[];
+    const place=(b)=>{let x,y;for(let k=0;k<50;k++){x=40+rnd(W);y=30+rnd(Hh);if(used.every(p=>Math.abs(p[0]-x)>170||Math.abs(p[1]-y)>70))break}used.push([x,y]);b.className='pos';b.style.left=x+'px';b.style.top=y+'px';m.appendChild(b)};
+    const t=document.createElement('button');t.textContent='Target';t.dataset.ok='1';
+    t.onclick=()=>{left--; log('hit',{left}); if(left===0)done('8 targets'); else setTimeout(round,250)};
+    place(t);for(const d of decoys){const b=document.createElement('button');b.textContent=d;place(b)}
+  }
+  round();
+}
+if(task==='orders'){
+  H.textContent='Open the orders, find Order #4821, and approve it.';
+  m.innerHTML='<div class="panel"><button data-ok="1" id="load">Load orders</button><div id="l"></div></div>';
+  document.getElementById('load').onclick=()=>{
+    const l=document.getElementById('l');l.innerHTML='<div class="spin"></div><p>Loading orders…</p>';
+    setTimeout(()=>{l.innerHTML='';[4807,4813,4815,4819,4821,4826,4830,4838].forEach(n=>{const r=document.createElement('div');r.className='row fade';r.innerHTML='<span>Order #'+n+' · '+(n%7+1)+' items</span>';const b=document.createElement('button');b.textContent='Open';b.dataset.ok=n===4821?'1':'';b.onclick=()=>{if(n!==4821)return;l.innerHTML='<div class="fade"><h3>Order #4821</h3><p>3 items, total $182.40</p></div>';setTimeout(()=>{const a=document.createElement('button');a.textContent='Approve';a.dataset.ok='1';a.className='fade';a.onclick=()=>done('approved #4821');l.appendChild(a)},900)};r.appendChild(b);l.appendChild(r)})},1600)};
+}
+if(task==='form'){
+  H.textContent='Fill the form: name Ada Lovelace, email ada@example.com, plan Team, tick the terms box, then submit.';
+  m.innerHTML=`<form class="panel" id="f" onsubmit="return false"><label>Name <input type="text" id="n"></label><label>Email <input type="text" id="e"></label>
+  <div>Plan: <label style="display:inline"><input type="radio" name="p" value="solo"> Solo</label> <label style="display:inline"><input type="radio" name="p" value="team"> Team</label> <label style="display:inline"><input type="radio" name="p" value="org"> Organisation</label></div>
+  <label><input type="checkbox" id="c"> I accept the terms</label><button data-ok="1" id="s">Submit</button><p id="err" style="color:#a22"></p></form>`;
+  document.getElementById('s').onclick=()=>{const p=(document.querySelector('input[name=p]:checked')||{}).value;const ok=document.getElementById('n').value.trim()==='Ada Lovelace'&&document.getElementById('e').value.trim()==='ada@example.com'&&p==='team'&&document.getElementById('c').checked;
+    if(ok)done('form sent');else{wrong++;log('bad_submit',{n:document.getElementById('n').value,e:document.getElementById('e').value,p,c:document.getElementById('c').checked});document.getElementById('err').textContent='Some fields are wrong. Check and submit again.'}};
+}
+if(task==='menu'){
+  H.textContent='Export the report as CSV from the File menu and confirm the export.';
+  m.innerHTML='<div style="padding:12px 20px;background:#e9ecf2"><button data-ok="1" id="file">File</button> <button>Edit</button> <button>View</button></div><div class="panel">Quarterly report, 42 rows.</div>';
+  document.getElementById('file').onclick=()=>{if(document.querySelector('.menu'))return;const mm=document.createElement('div');mm.className='menu fade';mm.style.left='20px';mm.style.top='60px';mm.innerHTML='<div>New</div><div>Open…</div><div id="ex">Export ▸</div><div>Print</div>';m.appendChild(mm);
+    document.getElementById('ex').onclick=()=>{const s=document.createElement('div');s.className='menu fade';s.style.left='222px';s.style.top='150px';s.innerHTML='<div>PDF</div><div id="csv">CSV</div><div>Excel</div>';m.appendChild(s);
+      document.getElementById('csv').onclick=()=>{document.querySelectorAll('.menu').forEach(x=>x.remove());setTimeout(()=>{const d=document.createElement('div');d.className='panel fade';d.style='position:absolute;left:30%;top:30%;box-shadow:0 8px 30px #0005';d.innerHTML='<p>Export 42 rows as CSV?</p>';const c=document.createElement('button');c.textContent='Confirm';c.dataset.ok='1';c.onclick=()=>done('exported CSV');const x=document.createElement('button');x.textContent='Cancel';d.append(c,' ',x);m.appendChild(d)},700)}}};
+}
+</script></body></html>
